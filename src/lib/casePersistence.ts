@@ -188,6 +188,7 @@ export interface SavedWorkspaceFile {
   capturedAt?: string | null;
   device?: string | null;
   coordSource?: string | null;
+  capturedSource?: string | null;
   forensicsProcessed?: boolean;
   digestFromBytes?: boolean;
   mediaMissing?: boolean;
@@ -217,6 +218,7 @@ export function toUploadedFile(raw: SavedWorkspaceFile, caseId?: string): Upload
     capturedAt: raw.capturedAt || null,
     device: raw.device || null,
     coordSource: raw.coordSource || null,
+    capturedSource: raw.capturedSource || null,
     forensicsProcessed: !!raw.digestFromBytes && !!raw.forensicsProcessed,
     mediaMissing: !!raw.mediaMissing,
     hasStoredBytes: !!raw.hasStoredBytes,

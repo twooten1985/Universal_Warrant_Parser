@@ -4,10 +4,12 @@
  * Images are not loaded from a network. Blur is chosen at export time.
  */
 import type { ForensicEvent } from '../types';
+import { SIDECAR_SOURCE, SIDECAR_SOURCE_LABEL } from './googleSidecar';
 import { redactIp, redactPiiText } from './portableCaseGenerator';
 import { chipTextColor, normalizeTagColor, tagsForLabels, type CustomTagDef } from './customTags';
 import { labelForGoogleCategoryId } from './googleCategories';
 import { mediaFileTagKey } from './mediaBrowser';
+import { planStaticMap, staticMapSvg, type StaticBasemap } from './staticMap';
 
 export const CASE_REPORT_VERSION = '5.1.2';
 
@@ -58,6 +60,8 @@ export interface CaseReportCard {
   mediaNote?: string;
   /** Google category label, when this card came from a Google return. */
   categoryNote?: string;
+  /** Where the time or place came from when it was not the file itself, e.g. Google sidecar JSON. */
+  metaSource?: string;
   tagChips?: Array<{ name: string; color: string }>;
 }
 
@@ -106,6 +110,8 @@ export interface CaseReportInput {
   locations: CaseReportLocation[];
   entities: CaseReportEntity[];
   sources: CaseReportSource[];
+  /** Bundled boundary lines for the offline map. Server exports set this; the map still draws without it. */
+  basemap?: StaticBasemap | null;
   totals: {
     events: number;
     tagged: number;
@@ -158,7 +164,7 @@ export const EVIDENCE_TYPES: Array<{ id: string; label: string; href: string; co
 
 const TYPE_BY_ID = new Map(EVIDENCE_TYPES.map(type => [type.id, type]));
 
-function evidenceType(id: string) {
+export function evidenceType(id: string) {
   return TYPE_BY_ID.get(id) || TYPE_BY_ID.get('other')!;
 }
 
@@ -171,7 +177,7 @@ export function mediaExhibitTimestamp(file: { capturedAt?: string | null; modifi
   return 'unknown';
 }
 
-function esc(value: unknown): string {
+export function esc(value: unknown): string {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -184,11 +190,11 @@ function slug(value: string): string {
   return out || 'item';
 }
 
-function colorFor(category: string): string {
+export function colorFor(category: string): string {
   return evidenceType(category).color;
 }
 
-function labelFor(category: string): string {
+export function labelFor(category: string): string {
   return evidenceType(category).label;
 }
 
@@ -206,7 +212,7 @@ function safeImageSrc(url: string): string {
   return '';
 }
 
-function zoneName(timeZone: string): string {
+export function zoneName(timeZone: string): string {
   const zone = timeZone || 'UTC';
   try {
     const parts = new Intl.DateTimeFormat('en-US', {
@@ -220,7 +226,7 @@ function zoneName(timeZone: string): string {
   }
 }
 
-function formatWhen(value: string, timeZone: string): string {
+export function formatWhen(value: string, timeZone: string): string {
   if (!value || value === 'unknown') return 'unknown';
   const parsed = Date.parse(value);
   if (Number.isNaN(parsed)) return 'unknown';
@@ -242,7 +248,7 @@ function formatWhen(value: string, timeZone: string): string {
   }
 }
 
-function redactText(value: string, options: CaseReportOptions): string {
+export function redactText(value: string, options: CaseReportOptions): string {
   let next = value || '';
   if (options.redactIpAddresses) {
     next = next.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, match => redactIp(match) || match);
@@ -251,13 +257,13 @@ function redactText(value: string, options: CaseReportOptions): string {
   return next;
 }
 
-function redactIpValue(value: string, options: CaseReportOptions): string {
+export function redactIpValue(value: string, options: CaseReportOptions): string {
   if (!value || !options.redactIpAddresses) return value || '';
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.includes(':')) return redactIp(value) || value;
   return redactText(value, options);
 }
 
-function applyCardRedaction(card: CaseReportCard, options: CaseReportOptions): CaseReportCard {
+export function applyCardRedaction(card: CaseReportCard, options: CaseReportOptions): CaseReportCard {
   return {
     ...card,
     sender: redactText(card.sender, options),
@@ -284,15 +290,26 @@ function donut(slices: Array<{ label: string; count: number; color: string; href
   return `<svg viewBox="0 0 42 42" class="donut" role="img" aria-label="Evidence by type"><g transform="rotate(-90 21 21)"><circle cx="21" cy="21" r="${radius}" fill="none" stroke="var(--line)" stroke-width="8"></circle>${rings.join('')}</g><text x="21" y="19.5" text-anchor="middle" class="donut-n">${total}</text><text x="21" y="25.5" text-anchor="middle" class="donut-lbl">items</text></svg>`;
 }
 
+/** Count cards per provider. "Google" and "google" are the same provider; the first spelling seen is shown. */
+export function providerCounts(cards: Array<{ provider?: string }>, fallback?: string): Map<string, number> {
+  const out = new Map<string, number>();
+  const shown = new Map<string, string>();
+  for (const card of cards) {
+    const raw = String(card.provider || fallback || 'Unknown provider').trim() || 'Unknown provider';
+    const key = raw.toLowerCase();
+    const prefer = fallback && fallback.toLowerCase() === key ? fallback : raw;
+    if (!shown.has(key)) shown.set(key, prefer);
+    const label = shown.get(key)!;
+    out.set(label, (out.get(label) || 0) + 1);
+  }
+  return out;
+}
+
 function summaryTable(counts: Record<string, number>, cards: CaseReportCard[], input: CaseReportInput, included: Set<string>): string {
   const types = EVIDENCE_TYPES.filter(type => included.has(type.id));
   const slices = types.map(type => ({ ...type, count: counts[type.id] || 0 })).filter(type => type.count > 0);
   const total = slices.reduce((sum, slice) => sum + slice.count, 0);
-  const byProvider = new Map<string, number>();
-  for (const card of cards) {
-    const provider = card.provider || input.providerName || 'Unknown provider';
-    byProvider.set(provider, (byProvider.get(provider) || 0) + 1);
-  }
+  const byProvider = providerCounts(cards, input.providerName);
   const rows: string[] = [];
   rows.push(`<tr class="first"><td class="lbl">Items in this summary</td><td class="n">${total}</td><td class="pct"></td></tr>`);
   rows.push(`<tr class="grp"><td colspan="3">By evidence type</td></tr>`);
@@ -353,7 +370,7 @@ function cardHtml(card: CaseReportCard, exhibitNumber: number, timeZone: string,
     ? `<details class="meta"><summary>Raw details</summary><pre>${esc(card.details)}</pre></details>`
     : `<details class="meta"><summary>Raw details</summary><p class="muted">No extra fields were stored for this record.</p></details>`;
   const typeId = idSuffix === '-media' ? 'media' : (card.category || 'other');
-  return `<article class="card" id="${esc(card.id)}${esc(idSuffix)}" data-time="${esc(card.timestamp === 'unknown' ? '' : card.timestamp)}" data-exhibit="${exhibitAttr}" data-search="${esc(search)}"><div class="catbar" style="background:${colorFor(typeId)}">${esc(exhibitLabel)} · ${esc(labelFor(typeId))}</div><div class="cardbody"><div class="when">${esc(when)}</div><div class="who">${esc(who)}</div><div class="content">${esc(card.content || '')}</div>${categoryNote}${chipBlock}${field('IP', card.ipAddress, true)}${field('Location', card.location)}${field('Source file', card.sourceFile, true)}${notes}${mediaNote}${mediaBlock(card.media)}${details}</div></article>`;
+  return `<article class="card" id="${esc(card.id)}${esc(idSuffix)}" data-time="${esc(card.timestamp === 'unknown' ? '' : card.timestamp)}" data-exhibit="${exhibitAttr}" data-search="${esc(search)}"><div class="catbar" style="background:${colorFor(typeId)}">${esc(exhibitLabel)} · ${esc(labelFor(typeId))}</div><div class="cardbody"><div class="when">${esc(when)}</div><div class="who">${esc(who)}</div><div class="content">${esc(card.content || '')}</div>${categoryNote}${chipBlock}${field('IP', card.ipAddress, true)}${field('Location', card.location)}${card.metaSource ? field('Time and place from', card.metaSource) : ''}${field('Source file', card.sourceFile, true)}${notes}${mediaNote}${mediaBlock(card.media)}${details}</div></article>`;
 }
 
 function section(id: string, title: string, count: number, body: string, typeId: string): string {
@@ -361,35 +378,29 @@ function section(id: string, title: string, count: number, body: string, typeId:
   return `<h2 class="catsec" id="${id}" style="border-left:6px solid ${color}">${esc(title)} <span class="n">(${count})</span><a class="toplink" href="#top">&#8593; top</a></h2>${body}`;
 }
 
-function locationPlot(points: CaseReportLocation[]): string {
+/** Most points listed under the map. The map itself plots every point. */
+export const LOCATION_LIST_LIMIT = 5000;
+
+export function osmLink(lat: number, lng: number): string {
+  return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(String(lat))}&mlon=${encodeURIComponent(String(lng))}#map=14/${lat}/${lng}`;
+}
+
+function locationPlot(points: CaseReportLocation[], basemap?: StaticBasemap | null): string {
   if (points.length === 0) return '<p class="muted">No coordinates were included.</p>';
-  let minLat = Math.min(...points.map(point => point.lat));
-  let maxLat = Math.max(...points.map(point => point.lat));
-  let minLng = Math.min(...points.map(point => point.lng));
-  let maxLng = Math.max(...points.map(point => point.lng));
-  if (minLat === maxLat) {
-    minLat -= 0.02;
-    maxLat += 0.02;
-  }
-  if (minLng === maxLng) {
-    minLng -= 0.02;
-    maxLng += 0.02;
-  }
-  const width = 800;
-  const height = 420;
-  const pad = 28;
-  const xOf = (lng: number) => pad + ((lng - minLng) / (maxLng - minLng)) * (width - pad * 2);
-  const yOf = (lat: number) => pad + ((maxLat - lat) / (maxLat - minLat)) * (height - pad * 2);
-  const dots = points.map(point => {
-    const href = point.cardId ? `#${point.cardId}` : '#sec-locations';
-    return `<a href="${esc(href)}"><circle class="plot" cx="${xOf(point.lng).toFixed(1)}" cy="${yOf(point.lat).toFixed(1)}" r="6"><title>${esc(point.label)}</title></circle></a>`;
-  }).join('');
-  const list = points.map(point => {
-    const osm = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(String(point.lat))}&mlon=${encodeURIComponent(String(point.lng))}#map=14/${point.lat}/${point.lng}`;
+  const map = planStaticMap(points, { width: 900, height: 480, basemap: basemap || null });
+  const markerOf = new Map<number, number>();
+  for (const marker of map.markers) for (const index of marker.members) markerOf.set(index, marker.n);
+  const shown = points.slice(0, LOCATION_LIST_LIMIT);
+  const anchored = new Set<number>();
+  const rows = shown.map((point, index) => {
+    const n = markerOf.get(index);
     const jump = point.cardId ? `<a href="#${esc(point.cardId)}">${esc(point.label)}</a>` : esc(point.label);
-    return `<li>${jump} <a href="${esc(osm)}">${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</a></li>`;
+    const anchor = n && !anchored.has(n) ? ` id="loc-${n}"` : '';
+    if (n) anchored.add(n);
+    return `<tr${anchor}><td class="n">${n || ''}</td><td>${jump}</td><td class="mono"><a href="${esc(osmLink(point.lat, point.lng))}">${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</a></td><td class="mono">${esc(point.capturedAt || '')}</td></tr>`;
   }).join('');
-  return `<svg class="plotmap" viewBox="0 0 ${width} ${height}" role="img" aria-label="Location plot without map tiles"><rect width="${width}" height="${height}" class="plotbg"></rect>${dots}</svg><ul class="loclist">${list}</ul><p class="muted">This plot is drawn from the coordinates alone. It does not download map tiles.</p>`;
+  const more = points.length > shown.length ? `<p class="muted">${points.length - shown.length} more locations are on the map and in the case but not listed here.</p>` : '';
+  return `<figure class="mapfig">${staticMapSvg(map)}<figcaption class="muted">${map.plotted} point${map.plotted === 1 ? '' : 's'} in ${map.markers.length} marker${map.markers.length === 1 ? '' : 's'}. ${esc(map.attribution)} This map is drawn offline from the coordinates. It does not download map tiles.</figcaption></figure><table class="gridtable loclist"><thead><tr><th>Map #</th><th>Record</th><th>Coordinates</th><th>Captured</th></tr></thead><tbody>${rows}</tbody></table>${more}`;
 }
 
 function accountTable(accounts: CaseReportAccount[], options: CaseReportOptions, timeZone: string): string {
@@ -479,6 +490,8 @@ h2.catsec .toplink{margin-left:auto;font-size:11px;font-weight:600;text-decorati
 .gridtable{border-collapse:collapse;width:100%;font-size:12px}
 .gridtable th,.gridtable td{border-bottom:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}
 .plotmap{width:100%;max-width:900px;height:auto;border:1px solid var(--line);border-radius:8px;background:#f4f1ea}
+.mapfig{margin:0 0 12px}.mapfig figcaption{font-size:11px;margin-top:4px}
+.loclist td.n{width:56px;text-align:right;font-weight:700;color:#c0392b}
 .plotbg{fill:#f4f1ea}
 .plot{fill:#2f6fd8;stroke:#fff;stroke-width:1.5}
 .loclist{font-size:12px}
@@ -608,54 +621,70 @@ const REPORT_JS = `
 })();
 `;
 
-export function buildCaseReportHtml(input: CaseReportInput, options: CaseReportOptions): string {
+export interface NumberedCard {
+  card: CaseReportCard;
+  exhibit: number;
+}
+
+/** What the report shows, shared by the HTML and PDF writers so both have the same content. */
+export interface CaseReportPlan {
+  zone: string;
+  numbered: NumberedCard[];
+  messages: NumberedCard[];
+  groups: Map<string, NumberedCard[]>;
+  timeline: NumberedCard[];
+  timelineTypes: string[];
+  timelineByType: Map<string, NumberedCard[]>;
+  media: NumberedCard[];
+  headerRows: Array<[string, string]>;
+  showAccount: boolean;
+  showMessages: boolean;
+  showTimeline: boolean;
+  showMedia: boolean;
+  showLocations: boolean;
+  showEntities: boolean;
+  showSources: boolean;
+  entities: CaseReportEntity[];
+  locations: CaseReportLocation[];
+  chipRows: Array<[string, string, number]>;
+  included: Set<string>;
+  typeCounts: Record<string, number>;
+  summaryCards: CaseReportCard[];
+}
+
+export function planCaseReport(input: CaseReportInput, options: CaseReportOptions): CaseReportPlan {
   const zone = options.timeZone || 'UTC';
   const cards = (options.exhibitsOnly ? input.cards.filter(card => card.tagged) : input.cards)
     .map(card => applyCardRedaction(card, options));
   let exhibit = 0;
-  const numbered = cards.map(card => {
+  const numbered: NumberedCard[] = cards.map(card => {
     if (card.tagged) exhibit += 1;
     return { card, exhibit: card.tagged ? exhibit : 0 };
   });
   const messages = numbered.filter(item => item.card.category === 'message');
   const timeline = numbered.filter(item => item.card.category !== 'message' && item.card.category !== 'media');
   const media = numbered.filter(item => item.card.media || item.card.category === 'media');
-  const groups = new Map<string, typeof messages>();
+  const groups = new Map<string, NumberedCard[]>();
   for (const item of messages) {
     const key = item.card.conversation || 'Conversation';
     const list = groups.get(key) || [];
     list.push(item);
     groups.set(key, list);
   }
-  const messageHtml = messages.length === 0
-    ? '<p class="muted">No messages in this report.</p>'
-    : [...groups.entries()].map(([name, items]) => {
-      const body = `<div class="card-list">${items.map(item => cardHtml(item.card, item.exhibit, zone)).join('')}</div>`;
-      return `<details class="convo" open><summary>${esc(name)} <span class="n">(${items.length})</span></summary>${body}</details>`;
-    }).join('');
   const timelineTypes = ['connection', 'call', 'file', 'profile', 'other'];
-  const timelineHtml = timelineTypes.map(typeId => {
-    const items = timeline.filter(item => evidenceType(item.card.category || 'other').id === typeId);
-    const type = evidenceType(typeId);
-    const body = items.length === 0
-      ? '<p class="muted">None in this report.</p>'
-      : `<div class="card-list">${items.map(item => cardHtml(item.card, item.exhibit, zone)).join('')}</div>`;
-    return `<h3 class="typesec" id="type-${typeId}" style="border-left:6px solid ${type.color}">${esc(type.label)} <span class="n">(${items.length})</span></h3>${body}`;
-  }).join('');
-  const mediaHtml = media.length === 0
-    ? '<p class="muted">No media in this report.</p>'
-    : `<div class="grid card-list">${media.map(item => cardHtml(item.card, item.exhibit, zone, item.card.category === 'media' ? '' : '-media')).join('')}</div>`;
-  const logo = safeLogo(input.logoDataUrl);
+  const timelineByType = new Map<string, NumberedCard[]>();
+  for (const typeId of timelineTypes) timelineByType.set(typeId, []);
+  for (const item of timeline) timelineByType.get(evidenceType(item.card.category || 'other').id)?.push(item);
   const showCase = options.includeCaseIdentifiers !== false;
-  const headerRows = [
+  const headerRows: Array<[string, string]> = [
     ['Agency', input.agency || '—'],
-    ...(showCase ? [['Case number', input.caseId || '—']] : []),
+    ...(showCase ? [['Case number', input.caseId || '—'] as [string, string]] : []),
     ['Item number', input.itemNumber || '—'],
-    ...(showCase ? [['Examiner', input.examiner || '—'], ['Subject', input.subject || '—']] : []),
+    ...(showCase ? [['Examiner', input.examiner || '—'] as [string, string], ['Subject', input.subject || '—'] as [string, string]] : []),
     ['Provider', input.providerName || '—'],
     ['Generated', formatWhen(input.generatedAtIso, zone)],
     ['Times shown in', zoneName(zone)],
-  ].map(([label, value]) => `<tr><td>${esc(label)}</td><td>${esc(value)}</td></tr>`).join('');
+  ];
   const showAccount = options.includeAccount;
   const showMessages = sectionOn(options.includeMessages, options.includeTimeline);
   const showTimeline = options.includeTimeline;
@@ -663,13 +692,11 @@ export function buildCaseReportHtml(input: CaseReportInput, options: CaseReportO
   const showLocations = options.includeLocations;
   const showEntities = options.includeEntities;
   const showSources = sectionOn(options.includeSources, true);
-  const entities = showEntities ? input.entities : [];
-  const entityHtml = entities.length === 0
-    ? '<p class="muted">No shared identifiers were included.</p>'
-    : `<table class="gridtable"><thead><tr><th>Value</th><th>Type</th><th>Providers</th><th>Where it appeared</th></tr></thead><tbody>${entities.map(entity => {
-      const value = entity.type === 'ip' ? redactIpValue(entity.value, options) : redactText(entity.value, options);
-      return `<tr><td class="mono">${esc(value)}</td><td>${esc(entity.type)}</td><td>${esc(entity.providers.join(', '))}</td><td>${esc(redactText(entity.detail, options))}</td></tr>`;
-    }).join('')}</tbody></table>`;
+  const entities = (showEntities ? input.entities : []).map(entity => ({
+    ...entity,
+    value: entity.type === 'ip' ? redactIpValue(entity.value, options) : redactText(entity.value, options),
+    detail: redactText(entity.detail, options),
+  }));
   const locations = (showLocations ? input.locations : []).filter(point => !options.exhibitsOnly || !!point.tagged);
   const chipRows: Array<[string, string, number]> = [];
   if (showAccount) chipRows.push(['sec-account', 'Account info', input.accounts.length]);
@@ -679,8 +706,6 @@ export function buildCaseReportHtml(input: CaseReportInput, options: CaseReportO
   if (showLocations) chipRows.push(['sec-locations', 'Locations', locations.length]);
   if (showEntities) chipRows.push(['sec-entities', 'Entity overlaps', entities.length]);
   if (showSources) chipRows.push(['sec-sources', 'Sources', input.sources.length]);
-  const chips = chipRows.map(([id, label, count]) => `<a href="#${id}">${esc(label)} <span class="n">${count}</span></a>`).join('');
-  const blurClass = options.blurImages ? ' class="blur"' : '';
   const included = new Set<string>();
   if (showAccount) included.add('account');
   if (showMessages) included.add('message');
@@ -698,13 +723,13 @@ export function buildCaseReportHtml(input: CaseReportInput, options: CaseReportO
   const typeCounts: Record<string, number> = {
     account: showAccount ? input.accounts.length : 0,
     message: showMessages ? messages.length : 0,
-    connection: showTimeline ? timeline.filter(item => evidenceType(item.card.category).id === 'connection').length : 0,
+    connection: showTimeline ? timelineByType.get('connection')!.length : 0,
     media: showMedia ? media.length : 0,
     location: showLocations ? locations.length : 0,
-    call: showTimeline ? timeline.filter(item => evidenceType(item.card.category).id === 'call').length : 0,
-    file: showTimeline ? timeline.filter(item => evidenceType(item.card.category).id === 'file').length : 0,
-    profile: showTimeline ? timeline.filter(item => evidenceType(item.card.category).id === 'profile').length : 0,
-    other: showTimeline ? timeline.filter(item => evidenceType(item.card.category).id === 'other').length : 0,
+    call: showTimeline ? timelineByType.get('call')!.length : 0,
+    file: showTimeline ? timelineByType.get('file')!.length : 0,
+    profile: showTimeline ? timelineByType.get('profile')!.length : 0,
+    other: showTimeline ? timelineByType.get('other')!.length : 0,
     entity: showEntities ? entities.length : 0,
     source: showSources ? input.sources.length : 0,
   };
@@ -715,6 +740,46 @@ export function buildCaseReportHtml(input: CaseReportInput, options: CaseReportO
       if (card.category === 'media' || card.media) return showMedia;
       return showTimeline;
     });
+  return {
+    zone, numbered, messages, groups, timeline, timelineTypes, timelineByType, media, headerRows,
+    showAccount, showMessages, showTimeline, showMedia, showLocations, showEntities, showSources,
+    entities, locations, chipRows, included, typeCounts, summaryCards,
+  };
+}
+
+export function buildCaseReportHtml(input: CaseReportInput, options: CaseReportOptions): string {
+  const plan = planCaseReport(input, options);
+  const {
+    zone, messages, groups, timeline, timelineTypes, timelineByType, media,
+    showAccount, showMessages, showTimeline, showMedia, showLocations, showEntities, showSources,
+    entities, locations, chipRows, included, typeCounts, summaryCards,
+  } = plan;
+  const messageHtml = messages.length === 0
+    ? '<p class="muted">No messages in this report.</p>'
+    : [...groups.entries()].map(([name, items]) => {
+      const body = `<div class="card-list">${items.map(item => cardHtml(item.card, item.exhibit, zone)).join('')}</div>`;
+      return `<details class="convo" open><summary>${esc(name)} <span class="n">(${items.length})</span></summary>${body}</details>`;
+    }).join('');
+  const timelineHtml = timelineTypes.map(typeId => {
+    const items = timelineByType.get(typeId) || [];
+    const type = evidenceType(typeId);
+    const body = items.length === 0
+      ? '<p class="muted">None in this report.</p>'
+      : `<div class="card-list">${items.map(item => cardHtml(item.card, item.exhibit, zone)).join('')}</div>`;
+    return `<h3 class="typesec" id="type-${typeId}" style="border-left:6px solid ${type.color}">${esc(type.label)} <span class="n">(${items.length})</span></h3>${body}`;
+  }).join('');
+  const mediaHtml = media.length === 0
+    ? '<p class="muted">No media in this report.</p>'
+    : `<div class="grid card-list">${media.map(item => cardHtml(item.card, item.exhibit, zone, item.card.category === 'media' ? '' : '-media')).join('')}</div>`;
+  const logo = safeLogo(input.logoDataUrl);
+  const headerRows = plan.headerRows.map(([label, value]) => `<tr><td>${esc(label)}</td><td>${esc(value)}</td></tr>`).join('');
+  const entityHtml = entities.length === 0
+    ? '<p class="muted">No shared identifiers were included.</p>'
+    : `<table class="gridtable"><thead><tr><th>Value</th><th>Type</th><th>Providers</th><th>Where it appeared</th></tr></thead><tbody>${entities.map(entity => {
+      return `<tr><td class="mono">${esc(entity.value)}</td><td>${esc(entity.type)}</td><td>${esc(entity.providers.join(', '))}</td><td>${esc(entity.detail)}</td></tr>`;
+    }).join('')}</tbody></table>`;
+  const chips = chipRows.map(([id, label, count]) => `<a href="#${id}">${esc(label)} <span class="n">${count}</span></a>`).join('');
+  const blurClass = options.blurImages ? ' class="blur"' : '';
   return `<!doctype html><html${blurClass}><head><meta charset="utf-8"><title>${esc(input.caseId || 'Case')} report</title><style>${REPORT_CSS}</style></head><body><a id="top"></a><div class="wrap">
 <header class="rpt">${logo ? `<img class="logo" src="${logo}" alt="">` : ''}<div><h1>${esc(input.caseId || 'Case report')}</h1><table>${headerRows}</table>${input.notes ? `<div class="hnotes">${esc(input.notes)}</div>` : ''}</div></header>
 <details class="summary" open><summary>Report summary</summary>${summaryTable(typeCounts, summaryCards, input, included)}</details>
@@ -724,7 +789,7 @@ ${showAccount ? section('sec-account', 'Account info', typeCounts.account, accou
 ${showMessages ? section('sec-messages', 'Messages', typeCounts.message, messageHtml, 'message') : ''}
 ${showTimeline ? section('sec-timeline', 'Timeline', timeline.length, timelineHtml, 'timeline') : ''}
 ${showMedia ? section('sec-media', 'Media', typeCounts.media, mediaHtml, 'media') : ''}
-${showLocations ? section('sec-locations', 'Locations', typeCounts.location, locationPlot(locations), 'location') : ''}
+${showLocations ? section('sec-locations', 'Locations', typeCounts.location, locationPlot(locations, input.basemap), 'location') : ''}
 ${showEntities ? section('sec-entities', 'Entity overlaps', typeCounts.entity, entityHtml, 'entity') : ''}
 ${showSources ? section('sec-sources', 'Sources', typeCounts.source, sourceTable(input.sources, input.totals, input.appVersion), 'source') : ''}
 <button type="button" id="showMore">Show more</button>
@@ -748,6 +813,8 @@ export interface ReportWorkspaceFile {
   provider?: string | null;
   returnId?: string | null;
   sourcePath?: string | null;
+  coordSource?: string | null;
+  capturedSource?: string | null;
 }
 
 export interface ReportAttachment {
@@ -795,6 +862,9 @@ export interface AssembleReportArgs {
   entities: CaseReportEntity[];
   vicHashes?: Iterable<string>;
   hashLabels?: Record<string, string[]>;
+  basemap?: StaticBasemap | null;
+  /** Server side: picks bundled boundary lines for the points that end up in the report. */
+  basemapResolver?: (points: CaseReportLocation[]) => StaticBasemap | null;
 }
 
 function zipMediaPath(file: ReportWorkspaceFile, used: Set<string>): string {
@@ -985,6 +1055,10 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
     const href = remember(file);
     const media = mediaOf(file, href, args.embedMedia, !!args.linkLocalMedia);
     media.matchLabel = matchLabel(file, vic, labels);
+    const fromSidecar: string[] = [];
+    if (file.capturedSource === SIDECAR_SOURCE && file.capturedAt) fromSidecar.push('capture time');
+    if (file.coordSource === SIDECAR_SOURCE && file.gps) fromSidecar.push('location');
+    const metaSource = fromSidecar.length ? `${SIDECAR_SOURCE_LABEL} (${fromSidecar.join(' and ')})` : '';
     cards.push({
       id: `media-${index + 1}`,
       tagged,
@@ -994,7 +1068,8 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
       recipient: '',
       content: file.name,
       ipAddress: '',
-      location: file.gps ? `${file.gps.lat}, ${file.gps.lng}` : '',
+      location: file.gps ? `${file.gps.lat}, ${file.gps.lng}${file.coordSource === SIDECAR_SOURCE ? ` (${SIDECAR_SOURCE_LABEL})` : ''}` : '',
+      ...(metaSource ? { metaSource } : {}),
       sourceFile: (file.name || '').replace(/\\/g, '/').split('/').pop() || '',
       notes: tags[key]?.notes || '',
       details: '',
@@ -1050,6 +1125,7 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
     }).filter(point => !args.exhibitsOnly || point.tagged),
     entities: args.entities,
     sources: [...sources.values()],
+    basemap: args.basemap || null,
     totals: {
       events: args.events.length,
       tagged: args.events.filter(event => tags[event.id]?.tagged).length + mediaFiles.filter(file => tags[mediaFileTagKey(file)]?.tagged).length,
@@ -1078,6 +1154,13 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
     includeSources: args.includeSources,
     includeCaseIdentifiers: args.includeCaseIdentifiers,
   };
+  if (!input.basemap && args.basemapResolver && args.includeLocations && input.locations.length) {
+    try {
+      input.basemap = args.basemapResolver(input.locations);
+    } catch {
+      input.basemap = null;
+    }
+  }
   return { input, options, attachments };
 }
 

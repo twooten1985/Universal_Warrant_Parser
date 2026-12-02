@@ -69,6 +69,10 @@ jobs:
           npx tsx scripts/verify-dropbox.ts
           npx tsx scripts/verify-html-report.ts
           npx tsx scripts/verify-pdf-report.ts
+          npx tsx scripts/verify-pdf-map.ts
+          npx tsx scripts/verify-google-save.ts
+          npx tsx scripts/verify-windows-paths.ts
+          npx tsx scripts/verify-google-sidecar.ts
           npx tsx scripts/verify-portable-stream.ts
 
       - name: Rebuild better-sqlite3 for Electron

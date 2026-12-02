@@ -16,6 +16,7 @@ import {
   loadTagDefinitions,
   loadEvents,
   saveWorkspace,
+  stageFileRows,
   deleteWorkspace,
   getLastCaseId,
   rememberLastCase,
@@ -41,6 +42,8 @@ import {
 } from "./src/lib/caseDatabase";
 import { hashBuffer, hashFileStream } from "./src/lib/streamHash";
 import { readMediaLocation } from "./src/lib/mediaLocation";
+import { findSidecarPath, readMediaLocationWithSidecar, readSidecarText } from "./src/lib/sidecarDisk";
+import { parseGoogleSidecar } from "./src/lib/googleSidecar";
 import { rescanCaseLocations } from "./src/lib/scanCaseLocations";
 import { parseFileAtPath, readTextPreview } from "./src/lib/parseSourceFile";
 import { cancelPortableExport, getPortableExport, startPortableExport } from "./src/lib/streamPortableCase";
@@ -48,6 +51,9 @@ import { startHtmlReportJob, startPdfReportJob, getReportJob } from "./src/lib/r
 import type { AssembleReportArgs } from "./src/lib/caseReportHtml";
 import type { ForensicEvent, ProviderType } from "./src/types";
 import { extractFrames, newJob } from "./src/lib/ffmpegFrames";
+import { folderSummary, isExtensionlessZip, pathKind } from "./src/lib/pathInspect";
+import { inventoryFolderDetailed } from "./src/lib/zipWorkspace";
+import { reportLocationsFromCase } from "./src/lib/reportLocations";
 
 function appendErrorLog(logPath: string, level: string, message: string, detail?: string): void {
   try {
@@ -95,6 +101,13 @@ async function startServer() {
   const logPath = path.join(dataDir, "uwrp-errors.log");
   const mediaCacheRoot = path.join(dataDir, "media-cache");
   fs.mkdirSync(dataDir, { recursive: true });
+
+  const hashSkipNoted = new Set<string>();
+  const noteHashSkip = (filePath: string, why: string) => {
+    if (hashSkipNoted.has(filePath) || hashSkipNoted.size > 5000) return;
+    hashSkipNoted.add(filePath);
+    appendErrorLog(logPath, "HASH", `Skipped hashing ${path.basename(filePath)}`, why);
+  };
 
   console.log(`[Backend] Initializing SQLite database at: ${dbPath}`);
   const db = new Database(dbPath);
@@ -177,6 +190,21 @@ async function startServer() {
     }
   });
 
+  // Files for a save arrive in batches; POST /api/cases with filesSaveId swaps them in.
+  app.post("/api/cases/:id/files", (req, res) => {
+    try {
+      const saveId = String(req.body?.saveId || "");
+      if (!saveId) return res.status(400).json({ error: "saveId is required" });
+      const files = Array.isArray(req.body?.files) ? req.body.files : [];
+      const offset = Math.max(0, parseInt(String(req.body?.offset || "0"), 10) || 0);
+      const staged = stageFileRows(db, req.params.id, saveId, files, offset, !!req.body?.reset);
+      res.json({ success: true, staged });
+    } catch (err: any) {
+      appendErrorLog(logPath, "SERVER", "Failed to stage case files for save", err.stack || err.message);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.post("/api/cases", (req, res) => {
     try {
       if (!req.body?.id) return res.status(400).json({ error: "Case id is required" });
@@ -189,6 +217,8 @@ async function startServer() {
         signature: req.body.signature,
         locationRev: Number(req.body.locationRev || 0),
         files: req.body.files,
+        filesSaveId: req.body.filesSaveId ? String(req.body.filesSaveId) : undefined,
+        filesExpected: req.body.filesExpected != null ? Number(req.body.filesExpected) : undefined,
         events: Array.isArray(req.body.events) ? req.body.events : undefined,
         accounts: req.body.accounts,
         accountChanges: req.body.accountChanges,
@@ -225,6 +255,44 @@ async function startServer() {
     }
   });
 
+  // What each dropped path is: a file, a folder, or a zip without ".zip".
+  app.post("/api/fs/kinds", (req, res) => {
+    try {
+      const paths = Array.isArray(req.body?.paths) ? req.body.paths.map((p: unknown) => String(p)).slice(0, 100000) : [];
+      const kinds = paths.map((p: string) => {
+        if (!isAllowedMediaPath(db, p)) return { path: p, kind: "missing", zip: false };
+        const kind = pathKind(p);
+        return { path: p, kind, zip: kind === "file" && isExtensionlessZip(p) };
+      });
+      res.json({ kinds });
+    } catch (err: any) {
+      appendErrorLog(logPath, "SERVER", "Failed to inspect dropped paths", err.stack || err.message);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // A dropped folder: every file under it (zips inside are expanded), registered for reading.
+  app.post("/api/folder/list", async (req, res) => {
+    try {
+      const dir = String(req.body?.path || "");
+      if (!dir || !isAllowedMediaPath(db, dir) || pathKind(dir) !== "directory") {
+        return res.status(400).json({ error: "folder path not registered" });
+      }
+      const out = await inventoryFolderDetailed(dir, path.join(mediaCacheRoot, "_folders"));
+      registerMediaPaths(db, out.entries.map((entry) => entry.path));
+      for (let i = 0; i < out.failed.length && i < 200; i++) {
+        appendErrorLog(logPath, "SKIP", out.failed[i].rel || path.basename(dir), out.failed[i].error);
+      }
+      res.json({
+        entries: out.entries.map(({ path: filePath, rel, name, size, head }) => ({ path: filePath, rel, name, size, head })),
+        failed: out.failed,
+      });
+    } catch (err: any) {
+      appendErrorLog(logPath, "FOLDER", "Failed to list dropped folder", err.stack || err.message);
+      res.status(500).json({ error: err?.message || String(err) });
+    }
+  });
+
   app.post("/api/apple/list", (req, res) => {
     try {
       const roots = req.body?.roots || {};
@@ -241,7 +309,7 @@ async function startServer() {
   app.post("/api/zip/workspace", async (req, res) => {
     try {
       const sourcePath = String(req.body?.sourcePath || "");
-      if (!sourcePath || !/\.zip$/i.test(sourcePath) || !isAllowedMediaPath(db, sourcePath)) {
+      if (!sourcePath || !isAllowedMediaPath(db, sourcePath) || !(/\.zip$/i.test(sourcePath) || isExtensionlessZip(sourcePath))) {
         return res.status(400).json({ error: "zip path not registered" });
       }
       const out = await extractZipToWorkspace(sourcePath, mediaCacheRoot);
@@ -474,8 +542,20 @@ async function startServer() {
         return res.json({ ...digests, missing: false, size: bytes.length });
       }
       const filePath = String(req.query.path || "");
-      if (!filePath || !isAllowedMediaPath(db, filePath) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-        return res.status(404).json({ missing: true });
+      if (!filePath || !isAllowedMediaPath(db, filePath)) {
+        return res.json({ missing: true, reason: "not-registered" });
+      }
+      const kind = pathKind(filePath);
+      if (kind === "directory") {
+        // A Google export folder such as account.id.Product.Category_001. The files
+        // inside are listed and hashed one by one; the folder itself has no digest.
+        const summary = folderSummary(filePath, 5000);
+        noteHashSkip(filePath, `Folder, not a file (${summary.files}${summary.truncated ? "+" : ""} files inside). Files inside are hashed individually.`);
+        return res.json({ missing: false, skipped: true, directory: true, reason: "directory", files: summary.files });
+      }
+      if (kind !== "file") {
+        noteHashSkip(filePath, kind === "missing" ? "Path no longer exists on disk." : "Not a regular file.");
+        return res.json({ missing: true, reason: kind });
       }
       const digests = await hashFileStream(filePath, ac.signal);
       if (!res.writableEnded) res.json({ ...digests, missing: false, size: fs.statSync(filePath).size });
@@ -491,16 +571,37 @@ async function startServer() {
       if (!filePath || !isAllowedMediaPath(db, filePath) || !fs.existsSync(filePath)) {
         return res.status(404).json({ missing: true });
       }
-      const found = readMediaLocation(filePath);
+      const found = readMediaLocationWithSidecar(filePath);
       const gps = found && found.lat != null && found.lng != null ? { lat: found.lat, lng: found.lng } : null;
       res.json({
         gps,
         gpsAlt: found?.alt ?? null,
         capturedAt: found?.capturedAt ?? null,
+        capturedSource: found?.capturedSource ?? null,
         device: found?.device ?? null,
         coordSource: found?.coordSource ?? null,
         missing: false,
       });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Google sidecar for one media file: "<media name>.json" in the same folder (exact, case-insensitive).
+  app.get("/api/media/sidecar", (req, res) => {
+    try {
+      const mediaPath = String(req.query.path || "");
+      const hinted = String(req.query.json || "");
+      let jsonPath = "";
+      if (hinted && isAllowedMediaPath(db, hinted) && fs.existsSync(hinted)) {
+        const expected = mediaPath ? `${path.basename(mediaPath)}.json`.toLowerCase() : "";
+        if (!expected || path.basename(hinted).toLowerCase() === expected) jsonPath = hinted;
+      }
+      if (!jsonPath && mediaPath && isAllowedMediaPath(db, mediaPath)) jsonPath = findSidecarPath(mediaPath) || "";
+      if (!jsonPath) return res.json({ found: false });
+      const raw = readSidecarText(jsonPath);
+      if (raw == null) return res.json({ found: true, name: path.basename(jsonPath), path: jsonPath, tooLarge: true });
+      res.json({ found: true, name: path.basename(jsonPath), path: jsonPath, raw, info: parseGoogleSidecar(raw) });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -536,9 +637,9 @@ async function startServer() {
       }
       const stat = fs.statSync(filePath);
       const digests = await hashFileStream(filePath);
-      let found: ReturnType<typeof readMediaLocation> = null;
+      let found: ReturnType<typeof readMediaLocationWithSidecar> = null;
       try {
-        found = readMediaLocation(filePath);
+        found = readMediaLocationWithSidecar(filePath);
       } catch {
         found = null;
       }
@@ -550,6 +651,7 @@ async function startServer() {
         gps,
         gpsAlt: found?.alt ?? null,
         capturedAt: found?.capturedAt ?? null,
+        capturedSource: found?.capturedSource ?? null,
         device: found?.device ?? null,
         coordSource: found?.coordSource ?? null,
         size: stat.size,
@@ -612,6 +714,7 @@ async function startServer() {
             capturedAt: f.captured_at || null,
             device: f.device || null,
             coordSource: f.coord_source || null,
+            capturedSource: f.captured_source || null,
             forensicsProcessed: f.forensics_processed === 1,
           })),
         events: events.map((e) => JSON.parse(e.event_json)),
@@ -695,6 +798,7 @@ async function startServer() {
                 capturedAt: f.captured_at || null,
                 device: f.device || null,
                 coordSource: f.coord_source || null,
+                capturedSource: f.captured_source || null,
                 forensicsProcessed: f.forensics_processed === 1,
               })),
               locationRev: Number(loaded.location_rev || 0),
@@ -817,6 +921,21 @@ async function startServer() {
     res.json(job || { cancelled: true });
   });
 
+  const savedLocations = (
+    caseDbId: string,
+    files: Array<{ name: string; relativePath?: string; sourcePath?: string | null; isMedia?: boolean; mediaType?: string | null; gps?: { lat: number; lng: number } | null; capturedAt?: string | null; coordSource?: string | null }>,
+    events: ForensicEvent[],
+    tags: Record<string, { tagged?: boolean }>
+  ) => {
+    const stored = [];
+    for (let offset = 0; offset < 500000; offset += 5000) {
+      const batch = loadCaseLocations(db, caseDbId, offset, 5000);
+      stored.push(...batch);
+      if (batch.length < 5000) break;
+    }
+    return reportLocationsFromCase(files, stored, events, tags || {});
+  };
+
   const reportFromSavedCase = (caseDbId: string, body: Record<string, unknown>): AssembleReportArgs => {
     const workspace = loadWorkspace(db, caseDbId);
     if (!workspace) throw new Error("Save the case before exporting. The report is built outside the window from the saved case.");
@@ -840,6 +959,8 @@ async function startServer() {
       provider: (file.provider as string) || null,
       returnId: (file.returnId as string) || null,
       sourcePath: String(file.sourcePath || ""),
+      coordSource: (file.coordSource as string) || null,
+      capturedSource: (file.capturedSource as string) || null,
     }));
     if (!events.length && !files.some(file => file.isMedia)) {
       throw new Error("This case has no saved records yet. Wait for the case to finish saving, then export again.");
@@ -877,7 +998,9 @@ async function startServer() {
       tags: body.evidenceTags && typeof body.evidenceTags === "object" ? body.evidenceTags as AssembleReportArgs["tags"] : workspace.evidence_tags,
       tagDefinitions: Array.isArray(body.tagDefinitions) ? body.tagDefinitions as AssembleReportArgs["tagDefinitions"] : workspace.tag_definitions,
       accounts: accounts || [],
-      locations: Array.isArray(body.locations) ? body.locations as AssembleReportArgs["locations"] : [],
+      locations: Array.isArray(body.locations) && body.locations.length
+        ? body.locations as AssembleReportArgs["locations"]
+        : savedLocations(caseDbId, files, events, (body.evidenceTags && typeof body.evidenceTags === "object" ? body.evidenceTags : workspace.evidence_tags) as Record<string, { tagged?: boolean }>),
       entities: Array.isArray(body.entities) ? body.entities as AssembleReportArgs["entities"] : [],
     };
   };
@@ -987,6 +1110,20 @@ async function startServer() {
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
+  });
+
+  // Request errors (a body over the size limit, broken JSON) used to fall through to
+  // Express's HTML error page: the window only saw "Save failed" and nothing was logged.
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!err) return next();
+    const status = Number(err.status || err.statusCode || 500);
+    const tooLarge = err.type === "entity.too.large" || status === 413;
+    const message = tooLarge
+      ? `The request to ${req.method} ${req.path} was ${err.length || "?"} bytes, over the ${err.limit || "?"}-byte limit.`
+      : (err.message || "Request failed");
+    appendErrorLog(logPath, "SERVER", `Request failed: ${req.method} ${req.path} (${status})`, err.stack || message);
+    if (res.headersSent) return next(err);
+    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message, status });
   });
 
   if (process.env.NODE_ENV !== "production") {

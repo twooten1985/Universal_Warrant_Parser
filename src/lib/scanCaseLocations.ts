@@ -4,7 +4,8 @@
 import fs from 'fs';
 import type { CaseDb } from './caseDatabase';
 import { countCaseLocations, replaceCaseLocations, setLocationRev, type StoredLocation } from './caseDatabase';
-import { readMediaLocation } from './mediaLocation';
+import { readMediaLocationWithSidecar } from './sidecarDisk';
+import { SIDECAR_SOURCE } from './googleSidecar';
 import {
   dedupeTextHits,
   eventSeedsFromEvents,
@@ -33,6 +34,7 @@ export interface MediaLocationPatch {
   capturedAt: string | null;
   device: string | null;
   coordSource: string | null;
+  capturedSource: string | null;
 }
 
 const TEXT_EXT = new Set(['.json', '.geojson', '.csv', '.tsv', '.txt']);
@@ -62,9 +64,11 @@ export function rescanCaseLocations(
 
   const mediaFiles = files.filter(f => f.isMedia);
   const patches: MediaLocationPatch[] = [];
+  // Sidecars whose coordinates were placed on their media file; their own point would be a duplicate.
+  const sidecarPlaced = new Set<string>();
   const update = db.prepare(
     `UPDATE case_files
-     SET gps_lat = ?, gps_lng = ?, gps_alt = ?, captured_at = ?, device = ?, coord_source = ?
+     SET gps_lat = ?, gps_lng = ?, gps_alt = ?, captured_at = ?, device = ?, coord_source = ?, captured_source = ?
      WHERE case_id = ? AND relative_path = ? AND name = ?`
   );
 
@@ -72,7 +76,7 @@ export function rescanCaseLocations(
     const file = mediaFiles[i];
     const source = file.sourcePath || '';
     if (!source || !fs.existsSync(source)) continue;
-    const found = readMediaLocation(source);
+    const found = readMediaLocationWithSidecar(source);
     const lat = found?.lat ?? null;
     const lng = found?.lng ?? null;
     const patch: MediaLocationPatch = {
@@ -83,7 +87,9 @@ export function rescanCaseLocations(
       capturedAt: found?.capturedAt ?? null,
       device: found?.device ?? null,
       coordSource: found?.coordSource ?? null,
+      capturedSource: found?.capturedSource ?? null,
     };
+    if (patch.coordSource === SIDECAR_SOURCE) sidecarPlaced.add(`${(file.relativePath || file.name).replace(/\\/g, '/').toLowerCase()}.json`);
     patches.push(patch);
     update.run(
       patch.gps?.lat ?? null,
@@ -92,6 +98,7 @@ export function rescanCaseLocations(
       patch.capturedAt,
       patch.device,
       patch.coordSource,
+      patch.capturedSource,
       caseId,
       patch.relativePath,
       patch.name
@@ -128,6 +135,7 @@ export function rescanCaseLocations(
         else hits = scanLooseText(content);
       }
     }
+    if (sidecarPlaced.has((file.relativePath || file.name).replace(/\\/g, '/').toLowerCase())) continue;
     hits = dedupeTextHits(hits, seeds, file.name, file.relativePath || file.name);
     let kind: 'sidecar' | 'location-record' = 'location-record';
     let mediaName: string | null = null;

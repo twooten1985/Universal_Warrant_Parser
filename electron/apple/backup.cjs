@@ -1,4 +1,5 @@
 'use strict';
+const { safeWindowsRelative } = require('./winpath.cjs');
 /**
  * iOS (iTunes/Finder-style) backup reader for the Apple backup viewer. Read-only.
  * - SQLite is first tried with a read-only `file:` URI plus immutable=1. The bundled better-sqlite3
@@ -517,7 +518,7 @@ async function extractZipBackup(zipPath, inner, destDir, onStatus) {
     z.on('entry', e => {
       const name = norm(e.fileName.replace(/\\/g, '/'));
       if (/\/$/.test(e.fileName) || (preLc && !name.toLowerCase().startsWith(preLc + '/'))) return z.readEntry();
-      const rel = preLc ? name.slice(pre.length + 1) : name; const out = path.resolve(rootAbs, ...rel.split('/').filter(s => s && s !== '.' && s !== '..'));
+      const rel = preLc ? name.slice(pre.length + 1) : name; const out = path.resolve(rootAbs, ...safeWindowsRelative(rel).split('/').filter(Boolean));
       if (!out.startsWith(rootAbs + path.sep)) return z.readEntry(); // zip-slip guard
       fs.mkdirSync(path.dirname(out), { recursive: true });
       z.openReadStream(e, (er, rs) => { if (er) return reject(er);

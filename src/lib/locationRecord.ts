@@ -48,6 +48,7 @@ export function coordSourceLabel(source?: string | null): string {
     case 'text': return 'Text record';
     case 'geojson': return 'GeoJSON';
     case 'event': return 'Parsed record';
+    case 'google-sidecar': return 'Google sidecar JSON';
     default: return source || 'Location';
   }
 }
@@ -70,6 +71,7 @@ export function osmLink(lat: number, lng: number): string {
 }
 
 export function mediaKindForSource(source: string | null | undefined, mediaType?: string | null): LocationKind {
+  if (source === 'google-sidecar') return 'sidecar';
   if (mediaType === 'video') return 'video-metadata';
   if (source && /quicktime|android|3gpp|loci|xyz/i.test(source)) return 'video-metadata';
   return 'photo-exif';

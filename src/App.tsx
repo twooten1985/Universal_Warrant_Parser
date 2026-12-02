@@ -319,7 +319,7 @@ export default function App() {
       }
       const data = await res.json();
       locationRevRef.current = Number(data.locationRev || locationRevRef.current);
-      const patches = new Map<string, { gps: { lat: number; lng: number } | null; gpsAlt: number | null; capturedAt: string | null; device: string | null; coordSource: string | null }>();
+      const patches = new Map<string, { gps: { lat: number; lng: number } | null; gpsAlt: number | null; capturedAt: string | null; capturedSource?: string | null; device: string | null; coordSource: string | null }>();
       for (const patch of data.media || []) {
         patches.set(`${patch.relativePath || ''}::${patch.name}`, patch);
       }
@@ -332,6 +332,7 @@ export default function App() {
             gps: patch.gps,
             gpsAlt: patch.gpsAlt,
             capturedAt: patch.capturedAt,
+            capturedSource: patch.capturedSource ?? null,
             device: patch.device,
             coordSource: patch.coordSource,
           };
@@ -532,11 +533,64 @@ export default function App() {
         gps: file.gps || null,
         gpsAlt: file.gpsAlt ?? null,
         capturedAt: file.capturedAt || null,
+        capturedSource: file.capturedSource || null,
         device: file.device || null,
         coordSource: file.coordSource || null,
         forensicsProcessed: !!file.forensicsProcessed,
         digestFromBytes: !!file.digestFromBytes,
       }));
+
+      // Files go up in batches, then one small metadata request swaps them in.
+      // beta.25 sent every file row in one JSON body; a large Google return went over
+      // the request limit, the server answered with an HTML error page, and the window
+      // only showed "Save failed".
+      const saveId = `save-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const caseUrl = `/api/cases/${encodeURIComponent(currentCaseDbId)}`;
+      const byteBudget = 4 * 1024 * 1024;
+      let batch: typeof filesForSave = [];
+      let batchBytes = 0;
+      let sent = 0;
+      const flushFiles = async (final: boolean) => {
+        if (!batch.length && !(final && sent === 0)) return;
+        const res = await fetch(`${caseUrl}/files`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ saveId, offset: sent, reset: sent === 0, files: batch }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(`Save failed while writing the file list (HTTP ${res.status})${err.error ? `: ${err.error}` : ''}`);
+        }
+        sent += batch.length;
+        batch = [];
+        batchBytes = 0;
+        if (!silent) {
+          flushSync(() => setBusy({ label: 'Saving case...', detail: 'Writing the file list', current: sent, total: filesForSave.length }));
+          await yieldToPaint();
+        }
+      };
+      for (let i = 0; i < filesForSave.length; i++) {
+        const row = filesForSave[i];
+        const approx = 400 + (row.name?.length || 0) + (row.relativePath?.length || 0) + (row.sourcePath?.length || 0) + (row.content?.length || 0);
+        if (batch.length && (batchBytes + approx > byteBudget || batch.length >= 5000)) await flushFiles(false);
+        batch.push(row);
+        batchBytes += approx;
+      }
+      await flushFiles(true);
+
+      const countsByReturn = new Map<string, { files: number; media: number }>();
+      for (let i = 0; i < prepared.length; i++) {
+        const key = prepared[i].returnId || '';
+        const row = countsByReturn.get(key) || { files: 0, media: 0 };
+        row.files += 1;
+        if (prepared[i].isMedia) row.media += 1;
+        countsByReturn.set(key, row);
+      }
+      const eventsByReturn = new Map<string, number>();
+      for (const event of parsedResult?.events || []) {
+        const key = event.returnId || '';
+        eventsByReturn.set(key, (eventsByReturn.get(key) || 0) + 1);
+      }
 
       const metaRes = await fetch('/api/cases', {
         method: 'POST',
@@ -549,12 +603,13 @@ export default function App() {
           active_provider: activeProvider,
           signature,
           locationRev: locationRevRef.current,
-          files: filesForSave,
+          filesSaveId: saveId,
+          filesExpected: filesForSave.length,
           returns: caseReturns.map(item => ({
             ...item,
-            fileCount: prepared.filter(file => file.returnId === item.id).length,
-            mediaCount: prepared.filter(file => file.returnId === item.id && file.isMedia).length,
-            eventCount: (parsedResult?.events || []).filter(event => event.returnId === item.id).length,
+            fileCount: countsByReturn.get(item.id)?.files || 0,
+            mediaCount: countsByReturn.get(item.id)?.media || 0,
+            eventCount: eventsByReturn.get(item.id) || 0,
           })),
           accounts: parsedResult?.accounts || [],
           accountChanges: parsedResult?.accountChanges || [],
@@ -567,7 +622,7 @@ export default function App() {
       });
       if (!metaRes.ok) {
         const err = await metaRes.json().catch(() => ({}));
-        throw new Error(err.error || 'Save failed');
+        throw new Error(`Save failed (HTTP ${metaRes.status})${err.error ? `: ${err.error}` : ''}`);
       }
 
       const events = parsedResult?.events || [];
@@ -591,7 +646,10 @@ export default function App() {
               complete: offset + slice.length >= events.length,
             }),
           });
-          if (!evRes.ok) throw new Error('Failed to store parsed records');
+          if (!evRes.ok) {
+            const err = await evRes.json().catch(() => ({}));
+            throw new Error(`Failed to store parsed records (HTTP ${evRes.status})${err.error ? `: ${err.error}` : ''}`);
+          }
           if (!silent) {
             flushSync(() => setBusy({
               label: 'Saving case...',
@@ -1382,8 +1440,10 @@ export default function App() {
 
     const applyOutcomes = (batch: AnalysisOutcome[]) => {
       if (!alive || batch.length === 0) return;
+      const byKey = new Map<string, AnalysisOutcome>();
+      for (const item of batch) byKey.set(fileKey(item), item);
       setLoadedFiles(prev => prev.map(file => {
-        const outcome = batch.find(item => fileKey(item) === fileKey(file));
+        const outcome = byKey.get(fileKey(file));
         if (!outcome) return file;
         const hashed = outcome.digestStatus === 'computed' && !!outcome.md5 && !!outcome.sha1 && !!outcome.sha256;
         return {
@@ -1397,6 +1457,7 @@ export default function App() {
           gps: outcome.gps || file.gps,
           gpsAlt: outcome.gpsAlt != null ? outcome.gpsAlt : file.gpsAlt,
           capturedAt: outcome.capturedAt || file.capturedAt,
+          capturedSource: outcome.capturedAt ? (outcome.capturedSource ?? null) : file.capturedSource,
           device: outcome.device || file.device,
           coordSource: outcome.coordSource || file.coordSource,
           mediaMissing: outcome.mediaMissing ?? file.mediaMissing,
@@ -1442,6 +1503,9 @@ export default function App() {
             if (res.status === 404) return { missing: true };
             if (!res.ok) throw new Error(`Hash failed (${res.status})`);
             const hashed = await res.json();
+            if (hashed.directory || hashed.skipped) {
+              return { skippedReason: 'Folder, not a file. The files inside it are hashed one by one.' };
+            }
             if (hashed.missing) return { missing: true };
             return { md5: hashed.md5 || undefined, sha1: hashed.sha1 || undefined, sha256: hashed.sha256 || undefined };
           },
@@ -1454,6 +1518,7 @@ export default function App() {
               gps: found.gps || null,
               gpsAlt: found.gpsAlt ?? null,
               capturedAt: found.capturedAt || null,
+              capturedSource: found.capturedSource || null,
               device: found.device || null,
               coordSource: found.coordSource || null,
             };
@@ -2568,6 +2633,25 @@ export default function App() {
         body: JSON.stringify({ paths: sourcePaths }),
       }).catch(() => {});
     }
+    // A dropped item can be a folder (an extracted Google export such as
+    // account.id.Product.Category_001) or a zip saved without ".zip". Ask the server
+    // once so folders are listed file by file and are never hashed as one file.
+    const pathKinds = new Map<string, { kind: string; zip: boolean }>();
+    if (sourcePaths.length > 0) {
+      try {
+        const kindsRes = await fetch('/api/fs/kinds', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: sourcePaths }),
+        });
+        if (kindsRes.ok) {
+          const body = await kindsRes.json();
+          for (const item of body.kinds || []) pathKinds.set(String(item.path), { kind: String(item.kind), zip: !!item.zip });
+        }
+      } catch {
+        /* treat every item as a file, as before */
+      }
+    }
 
     const index: UploadedFile[] = [];
     const parses: Array<{ name: string; relativePath?: string; size: number; provider?: ProviderType; isMedia?: boolean; parse: ParseResult | null }> = [];
@@ -2575,6 +2659,59 @@ export default function App() {
       ? planDropboxImport(files.map(file => file.webkitRelativePath || file.name))
       : null;
     if (dropboxPlan) skipped.push(...dropboxPlan.notes.map(note => ({ relativePath: note.relativePath, error: note.reason })));
+
+    const addListedEntries = async (entries: Array<{ name: string; rel: string; size: number; path: string }>, base: string) => {
+      for (let n = 0; n < entries.length; n++) {
+        const entry = entries[n];
+        if (n > 0 && n % 250 === 0) {
+          flushSync(() => setBusy({ label: 'Reading return...', detail: `${n} of ${entries.length} files`, current: n, total: entries.length }));
+          await yieldToPaint();
+        }
+        const uploaded = await uploadedFromInventory({
+          name: entry.name,
+          relativePath: `${base}/${entry.rel}`.replace(/\/{2,}/g, '/'),
+          bytes: new Uint8Array(),
+          size: entry.size,
+          isMedia: classifyReturnName(entry.name).isMedia,
+          mediaType: classifyReturnName(entry.name).mediaType,
+          text: null,
+        }, entry.path);
+        uploaded.size = entry.size;
+        index.push(uploaded);
+        const textName = entry.name.toLowerCase();
+        if (isTextReturnName(entry.name) || (importProvider === 'apple' && textName.endsWith('.xlsx')) || (importProvider === 'dropbox' && isDropboxUserReport(entry.name))) {
+          let parsed: ParseResult | null = null;
+          try {
+            const parsedRes = await fetch('/api/parse/source', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: importProvider,
+                name: entry.name,
+                relativePath: uploaded.relativePath,
+                sourcePath: entry.path,
+              }),
+            });
+            if (parsedRes.ok) {
+              parsed = await parsedRes.json();
+              const warnings = (parsed as { warnings?: SkippedItem[] }).warnings;
+              if (warnings?.length) skipped.push(...warnings);
+            }
+          } catch (err: any) {
+            reportClientError(`Could not parse ${entry.name}`, err?.stack || err?.message || String(err));
+          }
+          parses.push({
+            name: entry.name,
+            relativePath: uploaded.relativePath,
+            size: entry.size,
+            provider: importProvider,
+            isMedia: uploaded.isMedia,
+            parse: parsed,
+          });
+        }
+      }
+    };
+
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -2597,7 +2734,35 @@ export default function App() {
       }));
       if (i % 2 === 0) await yieldToPaint();
 
-      if (lowercaseName.endsWith('.zip')) {
+      const kindInfo = sourcePath ? pathKinds.get(sourcePath) : undefined;
+      if (kindInfo?.kind === 'directory') {
+        try {
+          flushSync(() => setBusy({ label: 'Listing folder...', detail: nameOnly, current: i + 1, total: files.length }));
+          const response = await fetch('/api/folder/list', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: sourcePath }),
+          });
+          const body = await response.json();
+          if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`);
+          await addListedEntries(body.entries || [], relPath);
+          if (body.failed?.length) {
+            skipped.push(...body.failed.map((item: { rel: string; error: string }) => ({ relativePath: `${relPath}/${item.rel}`, error: item.error })));
+          }
+        } catch (err: any) {
+          skipped.push({ relativePath: relPath, error: `Folder could not be listed: ${err?.message || String(err)}` });
+          reportClientError(`Could not list folder ${nameOnly}`, err?.stack || err?.message || String(err));
+        }
+        setProcessingProgress({ current: i + 1, total: files.length, currentFileName: nameOnly });
+        continue;
+      }
+      if (kindInfo?.kind === 'missing' && sourcePath && file.size === 0 && !file.type) {
+        skipped.push({ relativePath: relPath, error: 'This item is not a readable file on disk.' });
+        setProcessingProgress({ current: i + 1, total: files.length, currentFileName: nameOnly });
+        continue;
+      }
+
+      if (lowercaseName.endsWith('.zip') || kindInfo?.zip) {
         let kept = sourcePath;
         if (!kept && file.size <= 32 * 1024 * 1024) kept = await cacheReturnBytes(nameOnly, relPath, file);
         index.push({
@@ -2622,50 +2787,7 @@ export default function App() {
             const body = await response.json();
             if (!response.ok) throw new Error(body?.error || `HTTP ${response.status}`);
             const base = relPath.replace(/\.zip$/i, '');
-            for (const entry of body.entries || []) {
-              const uploaded = await uploadedFromInventory({
-                name: entry.name,
-                relativePath: `${base}/${entry.rel}`.replace(/\/{2,}/g, '/'),
-                bytes: new Uint8Array(),
-                size: entry.size,
-                isMedia: classifyReturnName(entry.name).isMedia,
-                mediaType: classifyReturnName(entry.name).mediaType,
-                text: null,
-              }, entry.path);
-              uploaded.size = entry.size;
-              index.push(uploaded);
-              const textName = entry.name.toLowerCase();
-              if (isTextReturnName(entry.name) || (importProvider === 'apple' && textName.endsWith('.xlsx')) || (importProvider === 'dropbox' && isDropboxUserReport(entry.name))) {
-                let parsed: ParseResult | null = null;
-                try {
-                  const parsedRes = await fetch('/api/parse/source', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      provider: importProvider,
-                      name: entry.name,
-                      relativePath: uploaded.relativePath,
-                      sourcePath: entry.path,
-                    }),
-                  });
-                  if (parsedRes.ok) {
-                    parsed = await parsedRes.json();
-                    const warnings = (parsed as { warnings?: SkippedItem[] }).warnings;
-                    if (warnings?.length) skipped.push(...warnings);
-                  }
-                } catch (err: any) {
-                  reportClientError(`Could not parse ${entry.name}`, err?.stack || err?.message || String(err));
-                }
-                parses.push({
-                  name: entry.name,
-                  relativePath: uploaded.relativePath,
-                  size: entry.size,
-                  provider: importProvider,
-                  isMedia: uploaded.isMedia,
-                  parse: parsed,
-                });
-              }
-            }
+            await addListedEntries(body.entries || [], base);
             if (body.failed?.length) {
               skipped.push(...body.failed.map((item: { rel: string; error: string }) => ({ relativePath: item.rel, error: item.error })));
               reportClientError(
@@ -3171,7 +3293,8 @@ export default function App() {
     embedMedia: reportEmbedMedia,
     evidenceTags,
     tagDefinitions,
-    locations: locationPoints.filter(point => point.kind !== 'ip').map(point => {
+    // A very long list is rebuilt from the saved case on the server instead of riding in this request.
+    locations: locationPoints.length > 20000 ? [] : locationPoints.filter(point => point.kind !== 'ip').map(point => {
       const tagKey = locationTagKey(point);
       return {
         lat: point.lat,
@@ -5282,6 +5405,12 @@ ${assocFilePathInZip}
                   focusName={mediaFocus?.name}
                   focusNonce={mediaFocus?.nonce || 0}
                   returns={caseReturns}
+                  timeZone={reportTimeZone}
+                  onOpenIp={(ip) => {
+                    setTimelineSearchQuery(ip);
+                    setActiveTab('timeline');
+                  }}
+                  onOpenMap={() => setActiveTab('ip-map')}
                   onOpenMessage={(eventId) => {
                     setChatFocus({ id: eventId, nonce: Date.now() });
                     setActiveTab('chats');
