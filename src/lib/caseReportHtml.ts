@@ -4,6 +4,7 @@
  * Images are not loaded from a network. Blur is chosen at export time.
  */
 import type { ForensicEvent } from '../types';
+import { SIDECAR_SOURCE, SIDECAR_SOURCE_LABEL } from './googleSidecar';
 import { redactIp, redactPiiText } from './portableCaseGenerator';
 import { chipTextColor, normalizeTagColor, tagsForLabels, type CustomTagDef } from './customTags';
 import { labelForGoogleCategoryId } from './googleCategories';
@@ -59,6 +60,8 @@ export interface CaseReportCard {
   mediaNote?: string;
   /** Google category label, when this card came from a Google return. */
   categoryNote?: string;
+  /** Where the time or place came from when it was not the file itself, e.g. Google sidecar JSON. */
+  metaSource?: string;
   tagChips?: Array<{ name: string; color: string }>;
 }
 
@@ -367,7 +370,7 @@ function cardHtml(card: CaseReportCard, exhibitNumber: number, timeZone: string,
     ? `<details class="meta"><summary>Raw details</summary><pre>${esc(card.details)}</pre></details>`
     : `<details class="meta"><summary>Raw details</summary><p class="muted">No extra fields were stored for this record.</p></details>`;
   const typeId = idSuffix === '-media' ? 'media' : (card.category || 'other');
-  return `<article class="card" id="${esc(card.id)}${esc(idSuffix)}" data-time="${esc(card.timestamp === 'unknown' ? '' : card.timestamp)}" data-exhibit="${exhibitAttr}" data-search="${esc(search)}"><div class="catbar" style="background:${colorFor(typeId)}">${esc(exhibitLabel)} · ${esc(labelFor(typeId))}</div><div class="cardbody"><div class="when">${esc(when)}</div><div class="who">${esc(who)}</div><div class="content">${esc(card.content || '')}</div>${categoryNote}${chipBlock}${field('IP', card.ipAddress, true)}${field('Location', card.location)}${field('Source file', card.sourceFile, true)}${notes}${mediaNote}${mediaBlock(card.media)}${details}</div></article>`;
+  return `<article class="card" id="${esc(card.id)}${esc(idSuffix)}" data-time="${esc(card.timestamp === 'unknown' ? '' : card.timestamp)}" data-exhibit="${exhibitAttr}" data-search="${esc(search)}"><div class="catbar" style="background:${colorFor(typeId)}">${esc(exhibitLabel)} · ${esc(labelFor(typeId))}</div><div class="cardbody"><div class="when">${esc(when)}</div><div class="who">${esc(who)}</div><div class="content">${esc(card.content || '')}</div>${categoryNote}${chipBlock}${field('IP', card.ipAddress, true)}${field('Location', card.location)}${card.metaSource ? field('Time and place from', card.metaSource) : ''}${field('Source file', card.sourceFile, true)}${notes}${mediaNote}${mediaBlock(card.media)}${details}</div></article>`;
 }
 
 function section(id: string, title: string, count: number, body: string, typeId: string): string {
@@ -810,6 +813,8 @@ export interface ReportWorkspaceFile {
   provider?: string | null;
   returnId?: string | null;
   sourcePath?: string | null;
+  coordSource?: string | null;
+  capturedSource?: string | null;
 }
 
 export interface ReportAttachment {
@@ -1050,6 +1055,10 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
     const href = remember(file);
     const media = mediaOf(file, href, args.embedMedia, !!args.linkLocalMedia);
     media.matchLabel = matchLabel(file, vic, labels);
+    const fromSidecar: string[] = [];
+    if (file.capturedSource === SIDECAR_SOURCE && file.capturedAt) fromSidecar.push('capture time');
+    if (file.coordSource === SIDECAR_SOURCE && file.gps) fromSidecar.push('location');
+    const metaSource = fromSidecar.length ? `${SIDECAR_SOURCE_LABEL} (${fromSidecar.join(' and ')})` : '';
     cards.push({
       id: `media-${index + 1}`,
       tagged,
@@ -1059,7 +1068,8 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
       recipient: '',
       content: file.name,
       ipAddress: '',
-      location: file.gps ? `${file.gps.lat}, ${file.gps.lng}` : '',
+      location: file.gps ? `${file.gps.lat}, ${file.gps.lng}${file.coordSource === SIDECAR_SOURCE ? ` (${SIDECAR_SOURCE_LABEL})` : ''}` : '',
+      ...(metaSource ? { metaSource } : {}),
       sourceFile: (file.name || '').replace(/\\/g, '/').split('/').pop() || '',
       notes: tags[key]?.notes || '',
       details: '',

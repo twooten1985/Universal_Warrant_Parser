@@ -35,6 +35,7 @@ export interface StoredFileInput {
   capturedAt?: string | null;
   device?: string | null;
   coordSource?: string | null;
+  capturedSource?: string | null;
   forensicsProcessed?: boolean;
   /** True only when md5, sha1, and sha256 were hashed from the original file bytes. */
   digestFromBytes?: boolean;
@@ -208,6 +209,7 @@ export function migrate(db: CaseDb): void {
   addColumn(db, 'ALTER TABLE case_files ADD COLUMN captured_at TEXT');
   addColumn(db, 'ALTER TABLE case_files ADD COLUMN device TEXT');
   addColumn(db, 'ALTER TABLE case_files ADD COLUMN coord_source TEXT');
+  addColumn(db, 'ALTER TABLE case_files ADD COLUMN captured_source TEXT');
   addColumn(db, 'ALTER TABLE case_files ADD COLUMN forensics_processed INTEGER');
   addColumn(db, 'ALTER TABLE case_files ADD COLUMN source_path TEXT');
   addColumn(db, 'ALTER TABLE case_files ADD COLUMN sha1 TEXT');
@@ -456,7 +458,7 @@ export function loadWorkspace(db: CaseDb, id: string): LoadedWorkspace | null {
   if (!caseMeta) return null;
   const files = db.prepare(
     `SELECT name, relative_path, size, is_media, media_type, provider, return_id, md5, sha1, sha256, is_screenshot,
-            skin_tone_percent, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source,
+            skin_tone_percent, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source, captured_source,
             forensics_processed, source_path, digest_from_bytes,
             CASE WHEN content IS NOT NULL AND length(content) > 0 THEN 1 ELSE 0 END AS has_content
      FROM case_files WHERE case_id = ? ORDER BY relative_path, name`
@@ -505,6 +507,7 @@ export function loadWorkspace(db: CaseDb, id: string): LoadedWorkspace | null {
       capturedAt: (f.captured_at as string) || null,
       device: (f.device as string) || null,
       coordSource: (f.coord_source as string) || null,
+      capturedSource: (f.captured_source as string) || null,
       forensicsProcessed: digestFromBytes && f.forensics_processed === 1,
       digestFromBytes,
       mediaMissing,
@@ -610,7 +613,7 @@ export function stageFileRows(db: CaseDb, caseId: string, saveId: string, files:
 
 function writeFileRows(db: CaseDb, id: string, locationRev: number | undefined, files: Iterable<StoredFileInput>): void {
   const priorRows = db.prepare(
-    `SELECT relative_path, name, content, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source
+    `SELECT relative_path, name, content, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source, captured_source
      FROM case_files WHERE case_id = ?`
   ).all(id) as Array<Record<string, unknown>>;
   const priorLoc = new Map<string, Record<string, unknown>>();
@@ -623,8 +626,8 @@ function writeFileRows(db: CaseDb, id: string, locationRev: number | undefined, 
     `INSERT OR REPLACE INTO case_files (
        case_id, name, content, size, is_media, media_type, relative_path, provider, return_id,
        md5, is_screenshot, skin_tone_percent, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source,
-       forensics_processed, source_path, sha1, sha256, digest_from_bytes
-     ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       forensics_processed, source_path, sha1, sha256, digest_from_bytes, captured_source
+     ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const allow = db.prepare(`INSERT OR IGNORE INTO media_allow (path) VALUES (?)`);
   for (const file of files) {
@@ -642,6 +645,7 @@ function writeFileRows(db: CaseDb, id: string, locationRev: number | undefined, 
     const capturedAt = keepLocations && prior ? prior.captured_at : (file.capturedAt ?? null);
     const device = keepLocations && prior ? prior.device : (file.device ?? null);
     const coordSource = keepLocations && prior ? prior.coord_source : (file.coordSource ?? null);
+    const capturedSource = keepLocations && prior ? prior.captured_source : (file.capturedSource ?? null);
     insertFile.run(
       id,
       file.name,
@@ -665,7 +669,8 @@ function writeFileRows(db: CaseDb, id: string, locationRev: number | undefined, 
       file.sourcePath || null,
       fromBytes ? (file.sha1 ?? null) : null,
       fromBytes ? (file.sha256 ?? null) : null,
-      fromBytes ? 1 : 0
+      fromBytes ? 1 : 0,
+      capturedSource ?? null
     );
     if (file.sourcePath) allow.run(file.sourcePath);
   }

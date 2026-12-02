@@ -31,6 +31,8 @@ import type { AnalysisSummary } from '../lib/mediaAnalysis';
 import { matchedDigestFields } from '../lib/hashMatchReport';
 import { coordSourceLabel, osmLink } from '../lib/locationRecord';
 import { MediaPager } from './MediaPager';
+import { GoogleSidecarPanel, UnpairedSidecars } from './GoogleSidecarPanel';
+import { pairGoogleSidecars, sidecarFileKey, SIDECAR_SOURCE_LABEL } from '../lib/googleSidecar';
 import { useHeicPreview } from '../lib/heicPreview';
 import { useGallerySettings, type ThumbMode } from '../lib/gallerySettings';
 
@@ -80,6 +82,12 @@ export interface MediaVaultProps {
   onOpenMessage?: (eventId: string) => void;
   /** Case returns, so the grid can be limited to one return. */
   returns?: ReadonlyArray<{ id: string; name: string; provider: string }>;
+  /** Case time zone for the Google details panel. */
+  timeZone?: string;
+  /** Open the timeline filtered to this IP address. */
+  onOpenIp?: (ip: string) => void;
+  /** Open the case map. */
+  onOpenMap?: () => void;
 }
 
 export function MediaVault({
@@ -109,6 +117,9 @@ export function MediaVault({
   focusNonce = 0,
   onOpenMessage,
   returns = [],
+  timeZone,
+  onOpenIp,
+  onOpenMap,
 }: MediaVaultProps) {
   const hashes = vicHashes || emptySet;
   const [kind, setKind] = useState<MediaKind>('all');
@@ -162,6 +173,8 @@ export function MediaVault({
   }, [zoom]);
 
   const snapMessages = useMemo(() => snapchatMessagesByFile(events || [], files), [events, files]);
+  // Google sidecars: "<media name>.json" in the same folder, exact only.
+  const sidecars = useMemo(() => pairGoogleSidecars(files), [files]);
 
   const eventByName = useMemo(() => {
     const map = new Map<string, ForensicEvent>();
@@ -236,6 +249,7 @@ export function MediaVault({
             </span>
           )}
         </h3>
+        <div className="mt-2"><UnpairedSidecars unpairedJson={sidecars.unpairedJson} mediaWithoutJson={sidecars.mediaWithoutJson} /></div>
         {analysisSummary && !forensicProgress && (
           <div className="mt-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300">
             <p className="font-bold text-slate-800 dark:text-slate-100">
@@ -670,6 +684,10 @@ export function MediaVault({
           hashHits={hashHits}
           messageId={snapMessages.get(snapchatFileKey(zoom))?.[0]?.id}
           onOpenMessage={onOpenMessage}
+          sidecar={sidecars.byMedia.get(sidecarFileKey(zoom)) || null}
+          timeZone={timeZone}
+          onOpenIp={onOpenIp ? (ip) => { setZoom(null); onOpenIp(ip); } : undefined}
+          onOpenMap={onOpenMap ? () => { setZoom(null); onOpenMap(); } : undefined}
         />
       )}
     </div>
@@ -737,7 +755,7 @@ function LocationFacts({ file }: { file: UploadedFile }) {
           <p className="font-mono text-xs text-amber-200">{file.gps.lat.toFixed(6)}, {file.gps.lng.toFixed(6)}</p>
           <p className="text-[11px] text-slate-300">Source: {coordSourceLabel(file.coordSource)}</p>
           {file.gpsAlt != null && <p className="text-[11px] text-slate-300">Altitude: {file.gpsAlt} m</p>}
-          {file.capturedAt && <p className="text-[11px] text-slate-300">Captured: {file.capturedAt}</p>}
+          {file.capturedAt && <p className="text-[11px] text-slate-300">Captured: {file.capturedAt}{file.capturedSource === 'google-sidecar' ? ` (${SIDECAR_SOURCE_LABEL})` : ''}</p>}
           {file.device && <p className="text-[11px] text-slate-300">Device: {file.device}</p>}
           <a
             href={osmLink(file.gps.lat, file.gps.lng)}
@@ -822,6 +840,10 @@ function MediaLightbox({
   hashHits,
   messageId,
   onOpenMessage,
+  sidecar,
+  timeZone,
+  onOpenIp,
+  onOpenMap,
 }: {
   file: UploadedFile;
   caseId: string;
@@ -840,12 +862,16 @@ function MediaLightbox({
   hashHits?: ReadonlyMap<string, HashHit[]> | null;
   messageId?: string;
   onOpenMessage?: (eventId: string) => void;
+  sidecar?: UploadedFile | null;
+  timeZone?: string;
+  onOpenIp?: (ip: string) => void;
+  onOpenMap?: () => void;
 }) {
   const zoomDisplay = mediaDisplaySrc({ ...file, caseId });
   const missing = failed || zoomDisplay.missing || !zoomDisplay.url;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-4xl overflow-hidden shadow-2xl relative flex flex-col md:flex-row">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-4xl max-h-[95vh] overflow-y-auto md:overflow-hidden shadow-2xl relative flex flex-col md:flex-row">
         <div className="flex-1 bg-black flex flex-col justify-between p-4 min-h-[300px] md:min-h-[500px]">
           <div className="flex items-center justify-between text-slate-400 text-xs font-mono pb-2 border-b border-white/10">
             <span>SYSTEM EXTRACT FILE</span>
@@ -873,7 +899,7 @@ function MediaLightbox({
           </div>
           <div className="text-slate-500 text-[10px] font-mono text-center">Source Name: {file.name}</div>
         </div>
-        <div className="w-full md:w-[350px] bg-slate-900 border-t md:border-t-0 md:border-l border-slate-850 p-6 flex flex-col justify-between text-left">
+        <div className="w-full md:w-[380px] md:overflow-y-auto bg-slate-900 border-t md:border-t-0 md:border-l border-slate-850 p-6 flex flex-col justify-between text-left">
           <div className="space-y-6">
             <div className="flex items-center justify-between">
               <div>
@@ -924,6 +950,7 @@ function MediaLightbox({
             <HashMatchBadges hashes={fileDigestList(file)} vicHashes={vicHashes} hashHits={hashHits} />
             <DigestLines file={file} vicHashes={vicHashes} hashHits={hashHits} />
             <LocationFacts file={file} />
+            <GoogleSidecarPanel file={file} sidecar={sidecar} timeZone={timeZone} onOpenIp={onOpenIp} onOpenMap={onOpenMap} />
             <div className="space-y-2">
               <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider">Examiner Notes</label>
               <textarea

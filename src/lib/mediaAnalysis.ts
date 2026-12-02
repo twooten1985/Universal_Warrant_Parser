@@ -37,6 +37,7 @@ export interface DigestResult {
   capturedAt?: string | null;
   device?: string | null;
   coordSource?: string | null;
+  capturedSource?: string | null;
   missing?: boolean;
   /** The path is not a single file (for example an extracted Google export folder). Not an error. */
   skippedReason?: string;
@@ -59,6 +60,7 @@ export interface AnalysisOutcome {
   capturedAt?: string | null;
   device?: string | null;
   coordSource?: string | null;
+  capturedSource?: string | null;
   mediaMissing?: boolean;
   forensicsProcessed: true;
   digestStatus: 'computed' | 'missing';
@@ -168,7 +170,7 @@ export async function runMediaAnalysis(
   files: AnalysisTarget[],
   deps: {
     digest: (file: AnalysisTarget) => Promise<DigestResult>;
-    locate?: (file: AnalysisTarget) => Promise<Pick<DigestResult, 'gps' | 'gpsAlt' | 'capturedAt' | 'device' | 'coordSource'>>;
+    locate?: (file: AnalysisTarget) => Promise<Pick<DigestResult, 'gps' | 'gpsAlt' | 'capturedAt' | 'device' | 'coordSource' | 'capturedSource'>>;
     skinTone?: (file: AnalysisTarget) => Promise<number>;
     isScreenshot?: (file: AnalysisTarget) => boolean;
     /** Ignored. Hashing is not timed out. Kept so older callers still compile. */
@@ -213,7 +215,7 @@ async function analyzeOne(
   file: AnalysisTarget,
   deps: {
     digest: (file: AnalysisTarget) => Promise<DigestResult>;
-    locate?: (file: AnalysisTarget) => Promise<Pick<DigestResult, 'gps' | 'gpsAlt' | 'capturedAt' | 'device' | 'coordSource'>>;
+    locate?: (file: AnalysisTarget) => Promise<Pick<DigestResult, 'gps' | 'gpsAlt' | 'capturedAt' | 'device' | 'coordSource' | 'capturedSource'>>;
     skinTone?: (file: AnalysisTarget) => Promise<number>;
     isScreenshot?: (file: AnalysisTarget) => boolean;
     signal?: AbortSignal;
@@ -312,12 +314,16 @@ async function analyzeOne(
   let capturedAt = digested.capturedAt;
   let device = digested.device;
   let coordSource = digested.coordSource;
+  let capturedSource = digested.capturedSource;
   if (file.isMedia && deps.locate) {
     try {
       const found = await withTimeout(deps.locate(file), locateTimeoutMs, `Metadata for ${file.name}`);
       if (found.gps) gps = found.gps;
       if (found.gpsAlt != null) gpsAlt = found.gpsAlt;
-      if (found.capturedAt) capturedAt = found.capturedAt;
+      if (found.capturedAt) {
+        capturedAt = found.capturedAt;
+        capturedSource = found.capturedSource ?? null;
+      }
       if (found.device) device = found.device;
       if (found.coordSource) coordSource = found.coordSource;
     } catch (err) {
@@ -339,6 +345,7 @@ async function analyzeOne(
     capturedAt,
     device,
     coordSource,
+    capturedSource,
     mediaMissing: false,
     digestStatus: 'computed',
   };

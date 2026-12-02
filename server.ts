@@ -42,6 +42,8 @@ import {
 } from "./src/lib/caseDatabase";
 import { hashBuffer, hashFileStream } from "./src/lib/streamHash";
 import { readMediaLocation } from "./src/lib/mediaLocation";
+import { findSidecarPath, readMediaLocationWithSidecar, readSidecarText } from "./src/lib/sidecarDisk";
+import { parseGoogleSidecar } from "./src/lib/googleSidecar";
 import { rescanCaseLocations } from "./src/lib/scanCaseLocations";
 import { parseFileAtPath, readTextPreview } from "./src/lib/parseSourceFile";
 import { cancelPortableExport, getPortableExport, startPortableExport } from "./src/lib/streamPortableCase";
@@ -569,16 +571,37 @@ async function startServer() {
       if (!filePath || !isAllowedMediaPath(db, filePath) || !fs.existsSync(filePath)) {
         return res.status(404).json({ missing: true });
       }
-      const found = readMediaLocation(filePath);
+      const found = readMediaLocationWithSidecar(filePath);
       const gps = found && found.lat != null && found.lng != null ? { lat: found.lat, lng: found.lng } : null;
       res.json({
         gps,
         gpsAlt: found?.alt ?? null,
         capturedAt: found?.capturedAt ?? null,
+        capturedSource: found?.capturedSource ?? null,
         device: found?.device ?? null,
         coordSource: found?.coordSource ?? null,
         missing: false,
       });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Google sidecar for one media file: "<media name>.json" in the same folder (exact, case-insensitive).
+  app.get("/api/media/sidecar", (req, res) => {
+    try {
+      const mediaPath = String(req.query.path || "");
+      const hinted = String(req.query.json || "");
+      let jsonPath = "";
+      if (hinted && isAllowedMediaPath(db, hinted) && fs.existsSync(hinted)) {
+        const expected = mediaPath ? `${path.basename(mediaPath)}.json`.toLowerCase() : "";
+        if (!expected || path.basename(hinted).toLowerCase() === expected) jsonPath = hinted;
+      }
+      if (!jsonPath && mediaPath && isAllowedMediaPath(db, mediaPath)) jsonPath = findSidecarPath(mediaPath) || "";
+      if (!jsonPath) return res.json({ found: false });
+      const raw = readSidecarText(jsonPath);
+      if (raw == null) return res.json({ found: true, name: path.basename(jsonPath), path: jsonPath, tooLarge: true });
+      res.json({ found: true, name: path.basename(jsonPath), path: jsonPath, raw, info: parseGoogleSidecar(raw) });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -614,9 +637,9 @@ async function startServer() {
       }
       const stat = fs.statSync(filePath);
       const digests = await hashFileStream(filePath);
-      let found: ReturnType<typeof readMediaLocation> = null;
+      let found: ReturnType<typeof readMediaLocationWithSidecar> = null;
       try {
-        found = readMediaLocation(filePath);
+        found = readMediaLocationWithSidecar(filePath);
       } catch {
         found = null;
       }
@@ -628,6 +651,7 @@ async function startServer() {
         gps,
         gpsAlt: found?.alt ?? null,
         capturedAt: found?.capturedAt ?? null,
+        capturedSource: found?.capturedSource ?? null,
         device: found?.device ?? null,
         coordSource: found?.coordSource ?? null,
         size: stat.size,
@@ -690,6 +714,7 @@ async function startServer() {
             capturedAt: f.captured_at || null,
             device: f.device || null,
             coordSource: f.coord_source || null,
+            capturedSource: f.captured_source || null,
             forensicsProcessed: f.forensics_processed === 1,
           })),
         events: events.map((e) => JSON.parse(e.event_json)),
@@ -773,6 +798,7 @@ async function startServer() {
                 capturedAt: f.captured_at || null,
                 device: f.device || null,
                 coordSource: f.coord_source || null,
+                capturedSource: f.captured_source || null,
                 forensicsProcessed: f.forensics_processed === 1,
               })),
               locationRev: Number(loaded.location_rev || 0),
@@ -934,6 +960,7 @@ async function startServer() {
       returnId: (file.returnId as string) || null,
       sourcePath: String(file.sourcePath || ""),
       coordSource: (file.coordSource as string) || null,
+      capturedSource: (file.capturedSource as string) || null,
     }));
     if (!events.length && !files.some(file => file.isMedia)) {
       throw new Error("This case has no saved records yet. Wait for the case to finish saving, then export again.");

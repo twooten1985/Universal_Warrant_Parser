@@ -41,7 +41,7 @@ export function reportLocationsFromCase(
     const kind = mediaKindForSource(file.coordSource, file.mediaType);
     const filePath = file.relativePath || file.sourcePath || '';
     const tagKey = locationTagKey({ id: `${file.relativePath || ''}-${file.name}`, kind, coordSource: file.coordSource, fileName: file.name, filePath });
-    push(kind, Number(file.gps.lat), Number(file.gps.lng), file.name, file.name, '', file.capturedAt || '', tagKey, '');
+    push(kind, Number(file.gps.lat), Number(file.gps.lng), file.coordSource === 'google-sidecar' ? `${file.name} (Google sidecar JSON)` : file.name, file.name, '', file.capturedAt || '', tagKey, '');
   }
   for (const row of stored) {
     const tagKey = locationTagKey({

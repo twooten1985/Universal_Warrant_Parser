@@ -588,20 +588,12 @@ export function scanTextFile(filePath: string): TextHit[] {
   return [];
 }
 
+/** Exact pairing only: "<media name>.json" (case-insensitive), same folder when paths are known. */
 export function isSidecarForMedia(jsonName: string, jsonRel: string, mediaName: string, mediaRel: string): boolean {
-  const jn = jsonName.toLowerCase();
-  const mn = mediaName.toLowerCase();
-  if (jn === `${mn}.json`) return true;
-  const dot = mn.lastIndexOf('.');
-  if (dot > 0 && jn === `${mn.slice(0, dot)}.json`) return true;
   if (jsonRel && mediaRel) {
-    const jr = jsonRel.toLowerCase();
-    const mr = mediaRel.toLowerCase();
-    if (jr === `${mr}.json`) return true;
-    const rd = mr.lastIndexOf('.');
-    if (rd > 0 && jr === `${mr.slice(0, rd)}.json`) return true;
+    return jsonRel.replace(/\\/g, '/').toLowerCase() === `${mediaRel.replace(/\\/g, '/').toLowerCase()}.json`;
   }
-  return false;
+  return jsonName.toLowerCase() === `${mediaName.toLowerCase()}.json`;
 }
 
 function looseTime(value?: string | null): string {

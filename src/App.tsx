@@ -319,7 +319,7 @@ export default function App() {
       }
       const data = await res.json();
       locationRevRef.current = Number(data.locationRev || locationRevRef.current);
-      const patches = new Map<string, { gps: { lat: number; lng: number } | null; gpsAlt: number | null; capturedAt: string | null; device: string | null; coordSource: string | null }>();
+      const patches = new Map<string, { gps: { lat: number; lng: number } | null; gpsAlt: number | null; capturedAt: string | null; capturedSource?: string | null; device: string | null; coordSource: string | null }>();
       for (const patch of data.media || []) {
         patches.set(`${patch.relativePath || ''}::${patch.name}`, patch);
       }
@@ -332,6 +332,7 @@ export default function App() {
             gps: patch.gps,
             gpsAlt: patch.gpsAlt,
             capturedAt: patch.capturedAt,
+            capturedSource: patch.capturedSource ?? null,
             device: patch.device,
             coordSource: patch.coordSource,
           };
@@ -532,6 +533,7 @@ export default function App() {
         gps: file.gps || null,
         gpsAlt: file.gpsAlt ?? null,
         capturedAt: file.capturedAt || null,
+        capturedSource: file.capturedSource || null,
         device: file.device || null,
         coordSource: file.coordSource || null,
         forensicsProcessed: !!file.forensicsProcessed,
@@ -1455,6 +1457,7 @@ export default function App() {
           gps: outcome.gps || file.gps,
           gpsAlt: outcome.gpsAlt != null ? outcome.gpsAlt : file.gpsAlt,
           capturedAt: outcome.capturedAt || file.capturedAt,
+          capturedSource: outcome.capturedAt ? (outcome.capturedSource ?? null) : file.capturedSource,
           device: outcome.device || file.device,
           coordSource: outcome.coordSource || file.coordSource,
           mediaMissing: outcome.mediaMissing ?? file.mediaMissing,
@@ -1515,6 +1518,7 @@ export default function App() {
               gps: found.gps || null,
               gpsAlt: found.gpsAlt ?? null,
               capturedAt: found.capturedAt || null,
+              capturedSource: found.capturedSource || null,
               device: found.device || null,
               coordSource: found.coordSource || null,
             };
@@ -5401,6 +5405,12 @@ ${assocFilePathInZip}
                   focusName={mediaFocus?.name}
                   focusNonce={mediaFocus?.nonce || 0}
                   returns={caseReturns}
+                  timeZone={reportTimeZone}
+                  onOpenIp={(ip) => {
+                    setTimelineSearchQuery(ip);
+                    setActiveTab('timeline');
+                  }}
+                  onOpenMap={() => setActiveTab('ip-map')}
                   onOpenMessage={(eventId) => {
                     setChatFocus({ id: eventId, nonce: Date.now() });
                     setActiveTab('chats');

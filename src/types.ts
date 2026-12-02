@@ -138,6 +138,8 @@ export interface UploadedFile {
   capturedAt?: string | null;
   device?: string | null;
   coordSource?: string | null;
+  /** Where capturedAt came from: 'media' (the file itself) or 'google-sidecar'. */
+  capturedSource?: string | null;
   forensicsProcessed?: boolean;
   /** Absolute path of the original file. Read-only; never written. */
   sourcePath?: string;

@@ -446,6 +446,7 @@ export async function writePdfReport(args: {
     if (c.categoryNote) rows.push(['Category', c.categoryNote, false]);
     if (c.ipAddress) rows.push(['IP', c.ipAddress, true]);
     if (c.location) rows.push(['Location', c.location, false]);
+    if (c.metaSource) rows.push(['Time and place from', c.metaSource, false]);
     if (c.sourceFile) rows.push(['Source file', c.sourceFile, true]);
     return rows;
   }

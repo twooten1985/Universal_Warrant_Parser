@@ -46,6 +46,8 @@ const needles = [
   'case_files_stage',
   'data-map="static"',
   '/api/folder/list',
+  '/api/media/sidecar',
+  'Google sidecar JSON',
 ];
 const forbidden = [/C:\\Users\\/i, /C:\/Users\//i, /C:\\UWRP-work/i, /C:\/UWRP-work/i];
 const allowDirs = new Set(['dist', 'electron']);
