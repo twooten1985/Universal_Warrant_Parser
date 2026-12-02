@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import SizedChart from './SizedChart';
 import { useMemo } from 'react';
 import { ForensicEvent } from '../types';
 import {
-  ResponsiveContainer,
   AreaChart,
   Area,
   XAxis,
@@ -125,8 +125,8 @@ export function ForensicCharts({ events }: ChartsProps) {
                 Insufficient timestamp attributes for volume mapping.
               </div>
             ) : (
-              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200}>
-                <AreaChart data={activityOverTimeData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+              <SizedChart minHeight={200}>{({ width, height }) => (
+                <AreaChart width={width} height={height} data={activityOverTimeData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                   <defs>
                     <linearGradient id="colorCount" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#4f46e5" stopOpacity={0.2}/>
@@ -142,7 +142,7 @@ export function ForensicCharts({ events }: ChartsProps) {
                   />
                   <Area type="monotone" dataKey="count" stroke="#4f46e5" strokeWidth={2.5} fillOpacity={1} fill="url(#colorCount)" name="Event Logs" />
                 </AreaChart>
-              </ResponsiveContainer>
+              )}</SizedChart>
             )}
           </div>
         </div>
@@ -158,8 +158,8 @@ export function ForensicCharts({ events }: ChartsProps) {
           </div>
 
           <div className="h-64">
-            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200}>
-              <BarChart data={activityByHourData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+            <SizedChart minHeight={200}>{({ width, height }) => (
+              <BarChart width={width} height={height} data={activityByHourData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                 <XAxis dataKey="hour" fontSize={9} stroke="#94a3b8" tickLine={false} interval={2} />
                 <YAxis stroke="#94a3b8" fontSize={11} tickLine={false} />
                 <Tooltip
@@ -179,7 +179,7 @@ export function ForensicCharts({ events }: ChartsProps) {
                   })}
                 </Bar>
               </BarChart>
-            </ResponsiveContainer>
+            )}</SizedChart>
           </div>
         </div>
       </div>

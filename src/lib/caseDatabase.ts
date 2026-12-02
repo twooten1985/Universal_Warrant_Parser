@@ -5,6 +5,7 @@
  */
 
 import fs from 'fs';
+import { safeWindowsRelative, safeWindowsSegment } from './winPath';
 import path from 'path';
 import type Database from 'better-sqlite3';
 import type { ForensicEvent, ParseResult, ProviderType } from '../types';
@@ -77,6 +78,14 @@ export interface SaveWorkspaceInput {
   /** Lower than the stored revision keeps location columns already written by a rescan. */
   locationRev?: number;
   returns?: CaseReturn[];
+  /**
+   * Files were sent earlier in batches to stageFileRows under this id.
+   * The save swaps them in. One big JSON body for a large return was the
+   * beta.25 Google save failure (over the request size limit).
+   */
+  filesSaveId?: string;
+  /** Rows the window sent for filesSaveId. A mismatch aborts the save before anything is replaced. */
+  filesExpected?: number;
 }
 
 function addColumn(db: CaseDb, sql: string): void {
@@ -275,6 +284,17 @@ export function migrate(db: CaseDb): void {
   addColumn(db, 'ALTER TABLE case_files ADD COLUMN return_id TEXT');
   addColumn(db, 'ALTER TABLE case_events ADD COLUMN return_id TEXT');
   addColumn(db, 'ALTER TABLE case_returns ADD COLUMN account_name TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS case_files_stage (
+      case_id TEXT NOT NULL,
+      save_id TEXT NOT NULL,
+      idx INTEGER NOT NULL,
+      file_json TEXT NOT NULL,
+      staged_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (case_id, save_id, idx)
+    );
+  `);
+  addColumn(db, 'ALTER TABLE case_files_stage ADD COLUMN staged_at INTEGER NOT NULL DEFAULT 0');
   backfillLegacyReturns(db);
 }
 
@@ -540,6 +560,117 @@ export function loadEvents(db: CaseDb, id: string, offset: number, limit: number
   return events;
 }
 
+/**
+ * Rows staged by stageFileRows, in order, a page at a time. Paged with .all()
+ * because better-sqlite3 cannot run the inserts while an iterate() is open.
+ */
+function* stagedFiles(db: CaseDb, caseId: string, saveId: string): Generator<StoredFileInput> {
+  const page = db.prepare(
+    `SELECT idx, file_json FROM case_files_stage WHERE case_id = ? AND save_id = ? AND idx > ? ORDER BY idx LIMIT 2000`
+  );
+  let last = -1;
+  for (;;) {
+    const rows = page.all(caseId, saveId, last) as Array<{ idx: number; file_json: string }>;
+    if (!rows.length) return;
+    for (const row of rows) {
+      last = row.idx;
+      try {
+        yield JSON.parse(row.file_json) as StoredFileInput;
+      } catch {
+        /* a damaged staged row is skipped, not fatal */
+      }
+    }
+  }
+}
+
+/**
+ * Stage one batch of file rows for a later saveWorkspace({ filesSaveId }).
+ * Each save has its own id, so an autosave and a manual save running at the same
+ * time never mix rows. reset also drops batches from saves abandoned over 30 minutes ago.
+ */
+export function stageFileRows(db: CaseDb, caseId: string, saveId: string, files: StoredFileInput[], offset: number, reset: boolean): number {
+  const tx = db.transaction(() => {
+    const now = Date.now();
+    if (reset) {
+      db.prepare(`DELETE FROM case_files_stage WHERE case_id = ? AND save_id = ?`).run(caseId, saveId);
+      db.prepare(`DELETE FROM case_files_stage WHERE case_id = ? AND save_id <> ? AND staged_at < ?`).run(caseId, saveId, now - 30 * 60 * 1000);
+    }
+    const insert = db.prepare(
+      `INSERT OR REPLACE INTO case_files_stage (case_id, save_id, idx, file_json, staged_at) VALUES (?, ?, ?, ?, ?)`
+    );
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      if (!file || typeof file.name !== 'string') continue;
+      insert.run(caseId, saveId, offset + i, JSON.stringify(file), now);
+    }
+  });
+  tx();
+  return (db.prepare(`SELECT COUNT(*) AS n FROM case_files_stage WHERE case_id = ? AND save_id = ?`).get(caseId, saveId) as { n: number }).n;
+}
+
+function writeFileRows(db: CaseDb, id: string, locationRev: number | undefined, files: Iterable<StoredFileInput>): void {
+  const priorRows = db.prepare(
+    `SELECT relative_path, name, content, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source
+     FROM case_files WHERE case_id = ?`
+  ).all(id) as Array<Record<string, unknown>>;
+  const priorLoc = new Map<string, Record<string, unknown>>();
+  for (const row of priorRows) priorLoc.set(`${row.relative_path || ''}::${row.name}`, row);
+  const revRow = db.prepare(`SELECT location_rev FROM cases WHERE id = ?`).get(id) as { location_rev?: number } | undefined;
+  const keepLocations = (locationRev ?? 0) < Number(revRow?.location_rev || 0);
+
+  db.prepare(`DELETE FROM case_files WHERE case_id = ?`).run(id);
+  const insertFile = db.prepare(
+    `INSERT OR REPLACE INTO case_files (
+       case_id, name, content, size, is_media, media_type, relative_path, provider, return_id,
+       md5, is_screenshot, skin_tone_percent, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source,
+       forensics_processed, source_path, sha1, sha256, digest_from_bytes
+     ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const allow = db.prepare(`INSERT OR IGNORE INTO media_allow (path) VALUES (?)`);
+  for (const file of files) {
+    const isMedia = !!file.isMedia;
+    // Never persist media bytes. Text content is stored only when there is
+    // no on-disk source to re-read (pasted text). It is not returned in bulk.
+    const fromBytes = !!file.digestFromBytes;
+    const prior = priorLoc.get(`${file.relativePath || ''}::${file.name}`);
+    const incoming = isMedia ? '' : (file.sourcePath ? '' : (file.content || ''));
+    const kept = !isMedia && !file.sourcePath && !incoming && typeof prior?.content === 'string' ? String(prior.content) : '';
+    const content = incoming || kept;
+    const gpsLat = keepLocations && prior ? prior.gps_lat : (file.gps?.lat ?? null);
+    const gpsLng = keepLocations && prior ? prior.gps_lng : (file.gps?.lng ?? null);
+    const gpsAlt = keepLocations && prior ? prior.gps_alt : (file.gpsAlt ?? null);
+    const capturedAt = keepLocations && prior ? prior.captured_at : (file.capturedAt ?? null);
+    const device = keepLocations && prior ? prior.device : (file.device ?? null);
+    const coordSource = keepLocations && prior ? prior.coord_source : (file.coordSource ?? null);
+    insertFile.run(
+      id,
+      file.name,
+      content,
+      file.size || 0,
+      isMedia ? 1 : 0,
+      file.mediaType || null,
+      file.relativePath || '',
+      file.provider || null,
+      file.returnId || null,
+      fromBytes ? (file.md5 || null) : null,
+      file.isScreenshot ? 1 : 0,
+      file.skinTonePercent ?? null,
+      gpsLat ?? null,
+      gpsLng ?? null,
+      gpsAlt ?? null,
+      capturedAt ?? null,
+      device ?? null,
+      coordSource ?? null,
+      fromBytes && file.forensicsProcessed ? 1 : 0,
+      file.sourcePath || null,
+      fromBytes ? (file.sha1 ?? null) : null,
+      fromBytes ? (file.sha256 ?? null) : null,
+      fromBytes ? 1 : 0
+    );
+    if (file.sourcePath) allow.run(file.sourcePath);
+  }
+}
+
 export function saveWorkspace(db: CaseDb, input: SaveWorkspaceInput): void {
   const now = new Date().toISOString();
   const id = input.id;
@@ -566,68 +697,16 @@ export function saveWorkspace(db: CaseDb, input: SaveWorkspaceInput): void {
       input.signature || ''
     );
 
-    if (Array.isArray(input.files)) {
-      const priorRows = db.prepare(
-        `SELECT relative_path, name, content, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source
-         FROM case_files WHERE case_id = ?`
-      ).all(id) as Array<Record<string, unknown>>;
-      const priorLoc = new Map<string, Record<string, unknown>>();
-      for (const row of priorRows) priorLoc.set(`${row.relative_path || ''}::${row.name}`, row);
-      const revRow = db.prepare(`SELECT location_rev FROM cases WHERE id = ?`).get(id) as { location_rev?: number } | undefined;
-      const keepLocations = (input.locationRev ?? 0) < Number(revRow?.location_rev || 0);
-
-      db.prepare(`DELETE FROM case_files WHERE case_id = ?`).run(id);
-      const insertFile = db.prepare(
-        `INSERT OR REPLACE INTO case_files (
-           case_id, name, content, size, is_media, media_type, relative_path, provider, return_id,
-           md5, is_screenshot, skin_tone_percent, gps_lat, gps_lng, gps_alt, captured_at, device, coord_source,
-           forensics_processed, source_path, sha1, sha256, digest_from_bytes
-         ) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const file of input.files) {
-        const isMedia = !!file.isMedia;
-        // Never persist media bytes. Text content is stored only when there is
-        // no on-disk source to re-read (pasted text). It is not returned in bulk.
-        const fromBytes = !!file.digestFromBytes;
-        const prior = priorLoc.get(`${file.relativePath || ''}::${file.name}`);
-        const incoming = isMedia ? '' : (file.sourcePath ? '' : (file.content || ''));
-        const kept = !isMedia && !file.sourcePath && !incoming && typeof prior?.content === 'string' ? String(prior.content) : '';
-        const content = incoming || kept;
-        const gpsLat = keepLocations && prior ? prior.gps_lat : (file.gps?.lat ?? null);
-        const gpsLng = keepLocations && prior ? prior.gps_lng : (file.gps?.lng ?? null);
-        const gpsAlt = keepLocations && prior ? prior.gps_alt : (file.gpsAlt ?? null);
-        const capturedAt = keepLocations && prior ? prior.captured_at : (file.capturedAt ?? null);
-        const device = keepLocations && prior ? prior.device : (file.device ?? null);
-        const coordSource = keepLocations && prior ? prior.coord_source : (file.coordSource ?? null);
-        insertFile.run(
-          id,
-          file.name,
-          content,
-          file.size || 0,
-          isMedia ? 1 : 0,
-          file.mediaType || null,
-          file.relativePath || '',
-          file.provider || null,
-          file.returnId || null,
-          fromBytes ? (file.md5 || null) : null,
-          file.isScreenshot ? 1 : 0,
-          file.skinTonePercent ?? null,
-          gpsLat ?? null,
-          gpsLng ?? null,
-          gpsAlt ?? null,
-          capturedAt ?? null,
-          device ?? null,
-          coordSource ?? null,
-          fromBytes && file.forensicsProcessed ? 1 : 0,
-          file.sourcePath || null,
-          fromBytes ? (file.sha1 ?? null) : null,
-          fromBytes ? (file.sha256 ?? null) : null,
-          fromBytes ? 1 : 0
-        );
-        if (file.sourcePath) {
-          db.prepare(`INSERT OR IGNORE INTO media_allow (path) VALUES (?)`).run(file.sourcePath);
-        }
+    if (input.filesSaveId) {
+      const staged = db.prepare(`SELECT COUNT(*) AS n FROM case_files_stage WHERE case_id = ? AND save_id = ?`).get(id, input.filesSaveId) as { n: number };
+      const expected = Number(input.filesExpected ?? staged.n);
+      if (staged.n !== expected) {
+        throw new Error(`The file list for this save is incomplete (${staged.n} of ${expected} rows arrived). Nothing was changed; save again.`);
       }
+      writeFileRows(db, id, input.locationRev, stagedFiles(db, id, input.filesSaveId));
+      db.prepare(`DELETE FROM case_files_stage WHERE case_id = ? AND save_id = ?`).run(id, input.filesSaveId);
+    } else if (Array.isArray(input.files)) {
+      writeFileRows(db, id, input.locationRev, input.files);
     }
 
     db.prepare(`DELETE FROM evidence_tags WHERE case_id = ?`).run(id);
@@ -899,6 +978,7 @@ export function deleteWorkspace(db: CaseDb, id: string): void {
     try { db.prepare(`DELETE FROM case_tag_defs WHERE case_id = ?`).run(id); } catch { /* older db before the table existed */ }
     db.prepare(`DELETE FROM case_locations WHERE case_id = ?`).run(id);
     db.prepare(`DELETE FROM case_files WHERE case_id = ?`).run(id);
+    try { db.prepare(`DELETE FROM case_files_stage WHERE case_id = ?`).run(id); } catch { /* older db */ }
     db.prepare(`DELETE FROM cases WHERE id = ?`).run(id);
     const last = getLastCaseId(db);
     if (last === id) rememberLastCase(db, null);
@@ -907,8 +987,10 @@ export function deleteWorkspace(db: CaseDb, id: string): void {
 }
 
 export function cacheMediaFile(root: string, caseId: string, relativePath: string, bytes: Buffer): string {
-  const safeRel = (relativePath || 'media.bin').replace(/\\/g, '/').split('/').filter(seg => seg && seg !== '.' && seg !== '..').join('/');
-  const dest = path.resolve(root, caseId, safeRel);
+  // Same Windows-safe naming as the zip workspace. iCloud mail names carry
+  // times such as 10:00:00 and a colon cannot be written on Windows.
+  const safeRel = safeWindowsRelative(relativePath || 'media.bin') || 'media.bin';
+  const dest = path.resolve(root, safeWindowsSegment(caseId), safeRel);
   const rootResolved = path.resolve(root);
   if (!dest.startsWith(rootResolved + path.sep) && dest !== rootResolved) {
     throw new Error('Refusing to write outside the media cache');
@@ -919,7 +1001,7 @@ export function cacheMediaFile(root: string, caseId: string, relativePath: strin
 }
 
 export function removeMediaCache(root: string, caseId: string): void {
-  const dest = path.resolve(root, caseId);
+  const dest = path.resolve(root, safeWindowsSegment(caseId));
   const rootResolved = path.resolve(root);
   if (!dest.startsWith(rootResolved + path.sep)) return;
   fs.rmSync(dest, { recursive: true, force: true });

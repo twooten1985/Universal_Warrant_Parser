@@ -1,4 +1,5 @@
 'use strict';
+const { safeWindowsRelative } = require('./winpath.cjs');
 /**
  * Apple iCloud return importer: main-process core.
  * Rules: passcodes are Buffers in memory only and go to gpg via stdin (never argv, logs or settings).
@@ -99,7 +100,9 @@ function extractZip(zipPath, destDir, opts = {}) {
       zip.on('entry', entry => {
         const name = entry.fileName.replace(/\\/g, '/');
         if (name.includes('__MACOSX/') || /\.DS_Store$/.test(name)) return zip.readEntry();
-        let target = path.resolve(root, name);
+        // Windows-safe disk name (a colon in an iCloud mail name cannot be written on Windows).
+        const diskName = safeWindowsRelative(name) + (/\/$/.test(name) ? '/' : '');
+        let target = path.resolve(root, diskName);
         if (target !== root && !target.startsWith(root + path.sep)) return zip.readEntry(); // zip-slip
         if (/\/$/.test(name)) { fs.mkdirSync(target, { recursive: true }); return zip.readEntry(); }
         fs.mkdirSync(path.dirname(target), { recursive: true });

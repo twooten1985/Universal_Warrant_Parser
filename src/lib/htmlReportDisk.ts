@@ -6,6 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import { assembleCaseReport, type AssembleReportArgs } from './caseReportHtml';
+import { basemapFor } from './staticMapBasemap';
 
 export interface HtmlReportResult {
   htmlPath: string;
@@ -45,7 +46,7 @@ export async function writeHtmlReportFolder(args: {
     throw new Error('Embedding this much media would build one huge HTML file and can close the window. Leave “Embed media as base64” off so media stays in a files folder.');
   }
   fs.mkdirSync(destDir, { recursive: true });
-  const built = assembleCaseReport({ ...args.report, embedMedia: args.report.embedMedia && mediaBytes <= 32 * 1024 * 1024 });
+  const built = assembleCaseReport({ ...args.report, basemapResolver: args.report.basemapResolver || basemapFor, embedMedia: args.report.embedMedia && mediaBytes <= 32 * 1024 * 1024 });
   const htmlPath = path.join(destDir, 'report.html');
   const mediaDir = path.join(destDir, 'files');
   fs.mkdirSync(mediaDir, { recursive: true });

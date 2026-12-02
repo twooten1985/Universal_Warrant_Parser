@@ -38,6 +38,8 @@ export interface DigestResult {
   device?: string | null;
   coordSource?: string | null;
   missing?: boolean;
+  /** The path is not a single file (for example an extracted Google export folder). Not an error. */
+  skippedReason?: string;
 }
 
 export type AnalysisStatus = 'analyzed' | 'skipped' | 'failed';
@@ -250,6 +252,15 @@ async function analyzeOne(
         digestStatus: 'missing',
       };
     }
+  }
+
+  if (digested.skippedReason) {
+    return {
+      ...base,
+      status: 'skipped',
+      reason: digested.skippedReason,
+      digestStatus: 'missing',
+    };
   }
 
   if (digested.missing) {

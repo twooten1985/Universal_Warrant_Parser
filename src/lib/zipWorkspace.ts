@@ -10,6 +10,8 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { createRequire } from 'module';
+import { safeWindowsSegment } from './winPath';
+import { lacksFileExtension } from './pathInspect';
 
 const req = createRequire(typeof __filename !== 'undefined' ? __filename : process.cwd() + '/index.js');
 
@@ -68,15 +70,7 @@ export function diskRelative(rel: string): string {
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (!part || part === '.' || part === '..') continue;
-    let safe = part.replace(/[<>:"|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '');
-    if (!safe || safe === '.' || safe === '..') safe = '_blank';
-    const stem = safe.replace(/\.[^.]+$/, '');
-    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) safe = `_${safe}`;
-    if (Buffer.byteLength(safe) > 160) {
-      const ext = path.posix.extname(safe).slice(0, 20);
-      const hash = crypto.createHash('sha1').update(part).digest('hex').slice(0, 8);
-      safe = `${safe.slice(0, 120)}_${hash}${ext}`;
-    }
+    const safe = safeWindowsSegment(part);
     out.push(safe);
   }
   let joined = out.join('/');
@@ -360,7 +354,8 @@ export async function inventoryFolderDetailed(
   };
   walk(dir, prefix);
   const seen = new Set(out.map(entry => `${entry.rel}|${entry.size}`));
-  const zips = out.filter(entry => entry.name.toLowerCase().endsWith('.zip'));
+  // Also zips saved without ".zip" (Google: account.id.Product.Category_001).
+  const zips = out.filter(entry => entry.name.toLowerCase().endsWith('.zip') || (entry.head.startsWith('504b0304') && lacksFileExtension(entry.name)));
   for (let i = 0; i < zips.length; i++) {
     const zip = zips[i];
     try {

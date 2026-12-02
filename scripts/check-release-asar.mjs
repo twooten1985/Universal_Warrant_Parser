@@ -43,6 +43,9 @@ const needles = [
   'case_tag_defs',
   'google-row:',
   'Tagged only',
+  'case_files_stage',
+  'data-map="static"',
+  '/api/folder/list',
 ];
 const forbidden = [/C:\\Users\\/i, /C:\/Users\//i, /C:\\UWRP-work/i, /C:\/UWRP-work/i];
 const allowDirs = new Set(['dist', 'electron']);
@@ -77,6 +80,10 @@ function walkText(dir, relBase = '') {
 walkText(extracted);
 
 const missing = needles.filter(needle => !blob.includes(needle));
+// Offline report map boundaries must ship inside the app.
+for (const rel of ['node_modules/world-atlas/land-50m.json', 'node_modules/us-atlas/counties-10m.json', 'node_modules/topojson-client/package.json']) {
+  if (!fs.existsSync(path.join(extracted, rel))) missing.push(rel);
+}
 const hits = [];
 for (const pattern of forbidden) {
   const found = blob.match(pattern);
