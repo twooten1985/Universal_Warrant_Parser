@@ -10,6 +10,8 @@ import { chipTextColor, normalizeTagColor, tagsForLabels, type CustomTagDef } fr
 import { labelForGoogleCategoryId } from './googleCategories';
 import { mediaFileTagKey } from './mediaBrowser';
 import { planStaticMap, staticMapSvg, type StaticBasemap } from './staticMap';
+import { exhibitEventsFromTags, type ExhibitMeta } from './exhibits';
+import { taggedLocationsFromTags } from './locationExhibit';
 
 export const CASE_REPORT_VERSION = '5.1.2';
 
@@ -76,6 +78,35 @@ export interface CaseReportLocation {
   tagged?: boolean;
 }
 
+export interface CaseReportMapCapture {
+  /** data:image/png or data:image/jpeg URL. */
+  dataUrl: string;
+  capturedAt: string;
+  caption?: string;
+}
+
+/** Accepts only a PNG/JPEG data URL under the size cap; anything else is dropped. */
+export const MAP_CAPTURE_MAX_CHARS = 24 * 1024 * 1024;
+export function cleanMapCapture(value: unknown): CaseReportMapCapture | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Record<string, unknown>;
+  const dataUrl = typeof v.dataUrl === 'string' ? v.dataUrl : '';
+  if (!dataUrl || dataUrl.length > MAP_CAPTURE_MAX_CHARS) return null;
+  if (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(dataUrl)) return null;
+  return {
+    dataUrl,
+    capturedAt: typeof v.capturedAt === 'string' ? v.capturedAt.slice(0, 64) : '',
+    caption: typeof v.caption === 'string' ? v.caption.slice(0, 400) : '',
+  };
+}
+
+export interface CaseReportPreviewLimit {
+  /** Most record cards to build for the in-window preview. Tagged records come first. */
+  maxCards: number;
+  /** Most media cards to build for the in-window preview. Tagged media come first. */
+  maxMedia: number;
+}
+
 export interface CaseReportEntity {
   value: string;
   type: string;
@@ -112,6 +143,10 @@ export interface CaseReportInput {
   sources: CaseReportSource[];
   /** Bundled boundary lines for the offline map. Server exports set this; the map still draws without it. */
   basemap?: StaticBasemap | null;
+  /** Picture taken with Capture on the Locations tab. Shown above the offline map. */
+  mapCapture?: CaseReportMapCapture | null;
+  /** Set only for the in-window preview when the case was cut down to stay responsive. */
+  previewNote?: string;
   totals: {
     events: number;
     tagged: number;
@@ -385,8 +420,14 @@ export function osmLink(lat: number, lng: number): string {
   return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(String(lat))}&mlon=${encodeURIComponent(String(lng))}#map=14/${lat}/${lng}`;
 }
 
-function locationPlot(points: CaseReportLocation[], basemap?: StaticBasemap | null): string {
-  if (points.length === 0) return '<p class="muted">No coordinates were included.</p>';
+function mapCaptureHtml(capture?: CaseReportMapCapture | null, timeZone = 'UTC'): string {
+  if (!capture?.dataUrl) return '';
+  const when = capture.capturedAt ? ` Captured ${esc(formatWhen(capture.capturedAt, timeZone))}.` : '';
+  return `<figure class="mapfig mapcapture" id="map-capture"><img src="${esc(capture.dataUrl)}" alt="Locations map capture" style="max-width:100%;height:auto;border:1px solid #d5d9e0;border-radius:6px"/><figcaption class="muted">Map capture from the Locations tab.${when}${capture.caption ? ` ${esc(capture.caption)}` : ''}</figcaption></figure>`;
+}
+
+function locationPlot(points: CaseReportLocation[], basemap?: StaticBasemap | null, capture?: CaseReportMapCapture | null, timeZone = 'UTC'): string {
+  if (points.length === 0) return capture?.dataUrl ? `${mapCaptureHtml(capture, timeZone)}<p class="muted">No coordinates were included.</p>` : '<p class="muted">No coordinates were included.</p>';
   const map = planStaticMap(points, { width: 900, height: 480, basemap: basemap || null });
   const markerOf = new Map<number, number>();
   for (const marker of map.markers) for (const index of marker.members) markerOf.set(index, marker.n);
@@ -400,7 +441,7 @@ function locationPlot(points: CaseReportLocation[], basemap?: StaticBasemap | nu
     return `<tr${anchor}><td class="n">${n || ''}</td><td>${jump}</td><td class="mono"><a href="${esc(osmLink(point.lat, point.lng))}">${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</a></td><td class="mono">${esc(point.capturedAt || '')}</td></tr>`;
   }).join('');
   const more = points.length > shown.length ? `<p class="muted">${points.length - shown.length} more locations are on the map and in the case but not listed here.</p>` : '';
-  return `<figure class="mapfig">${staticMapSvg(map)}<figcaption class="muted">${map.plotted} point${map.plotted === 1 ? '' : 's'} in ${map.markers.length} marker${map.markers.length === 1 ? '' : 's'}. ${esc(map.attribution)} This map is drawn offline from the coordinates. It does not download map tiles.</figcaption></figure><table class="gridtable loclist"><thead><tr><th>Map #</th><th>Record</th><th>Coordinates</th><th>Captured</th></tr></thead><tbody>${rows}</tbody></table>${more}`;
+  return `${mapCaptureHtml(capture, timeZone)}<figure class="mapfig">${staticMapSvg(map)}<figcaption class="muted">${map.plotted} point${map.plotted === 1 ? '' : 's'} in ${map.markers.length} marker${map.markers.length === 1 ? '' : 's'}. ${esc(map.attribution)} This map is drawn offline from the coordinates. It does not download map tiles.</figcaption></figure><table class="gridtable loclist"><thead><tr><th>Map #</th><th>Record</th><th>Coordinates</th><th>Captured</th></tr></thead><tbody>${rows}</tbody></table>${more}`;
 }
 
 function accountTable(accounts: CaseReportAccount[], options: CaseReportOptions, timeZone: string): string {
@@ -781,6 +822,7 @@ export function buildCaseReportHtml(input: CaseReportInput, options: CaseReportO
   const chips = chipRows.map(([id, label, count]) => `<a href="#${id}">${esc(label)} <span class="n">${count}</span></a>`).join('');
   const blurClass = options.blurImages ? ' class="blur"' : '';
   return `<!doctype html><html${blurClass}><head><meta charset="utf-8"><title>${esc(input.caseId || 'Case')} report</title><style>${REPORT_CSS}</style></head><body><a id="top"></a><div class="wrap">
+${input.previewNote ? `<div class="previewnote" id="preview-note" style="margin:0 0 12px;padding:10px 14px;border:1px solid #f0b429;background:#fff8e1;color:#5c4400;border-radius:8px;font-size:13px">${esc(input.previewNote)}</div>` : ''}
 <header class="rpt">${logo ? `<img class="logo" src="${logo}" alt="">` : ''}<div><h1>${esc(input.caseId || 'Case report')}</h1><table>${headerRows}</table>${input.notes ? `<div class="hnotes">${esc(input.notes)}</div>` : ''}</div></header>
 <details class="summary" open><summary>Report summary</summary>${summaryTable(typeCounts, summaryCards, input, included)}</details>
 <nav class="toc"><span class="lbl">Jump to section:</span>${chips}</nav>
@@ -789,7 +831,7 @@ ${showAccount ? section('sec-account', 'Account info', typeCounts.account, accou
 ${showMessages ? section('sec-messages', 'Messages', typeCounts.message, messageHtml, 'message') : ''}
 ${showTimeline ? section('sec-timeline', 'Timeline', timeline.length, timelineHtml, 'timeline') : ''}
 ${showMedia ? section('sec-media', 'Media', typeCounts.media, mediaHtml, 'media') : ''}
-${showLocations ? section('sec-locations', 'Locations', typeCounts.location, locationPlot(locations, input.basemap), 'location') : ''}
+${showLocations ? section('sec-locations', 'Locations', typeCounts.location, locationPlot(locations, input.basemap, input.mapCapture, zone), 'location') : ''}
 ${showEntities ? section('sec-entities', 'Entity overlaps', typeCounts.entity, entityHtml, 'entity') : ''}
 ${showSources ? section('sec-sources', 'Sources', typeCounts.source, sourceTable(input.sources, input.totals, input.appVersion), 'source') : ''}
 <button type="button" id="showMore">Show more</button>
@@ -855,7 +897,7 @@ export interface AssembleReportArgs {
   linkLocalMedia?: boolean;
   events: ForensicEvent[];
   files: ReportWorkspaceFile[];
-  tags: Record<string, { tagged?: boolean; notes?: string; labels?: string[] }>;
+  tags: Record<string, { tagged?: boolean; notes?: string; labels?: string[]; meta?: ExhibitMeta }>;
   tagDefinitions?: CustomTagDef[];
   accounts: CaseReportAccount[];
   locations: CaseReportLocation[];
@@ -865,6 +907,19 @@ export interface AssembleReportArgs {
   basemap?: StaticBasemap | null;
   /** Server side: picks bundled boundary lines for the points that end up in the report. */
   basemapResolver?: (points: CaseReportLocation[]) => StaticBasemap | null;
+  /** Picture from Capture on the Locations tab. */
+  mapCapture?: CaseReportMapCapture | null;
+  /** In-window preview only: build at most this many cards so a large case still previews. */
+  previewLimit?: CaseReportPreviewLimit | null;
+}
+
+/** Keeps tagged items first, then the rest, up to `max`, in their original order. */
+function limitForPreview<T>(items: T[], max: number, isTagged: (item: T) => boolean): T[] {
+  if (items.length <= max) return items;
+  const keep = new Set<number>();
+  for (let i = 0; i < items.length && keep.size < max; i++) if (isTagged(items[i])) keep.add(i);
+  for (let i = 0; i < items.length && keep.size < max; i++) keep.add(i);
+  return items.filter((_, i) => keep.has(i));
 }
 
 function zipMediaPath(file: ReportWorkspaceFile, used: Set<string>): string {
@@ -996,7 +1051,13 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
   for (const file of args.files) {
     if (file.name && !fileByName.has(file.name)) fileByName.set(file.name, file);
   }
-  const included = args.exhibitsOnly ? args.events.filter(event => tags[event.id]?.tagged) : args.events;
+  // Tags that are not parsed records (tagged map points, iCloud/backup items, …) become exhibit records,
+  // the same as the Exhibits page, so server-built HTML/PDF reports include them too.
+  const eventIds = new Set(args.events.map(event => event.id));
+  const allEvents = args.events.concat(exhibitEventsFromTags(tags as Parameters<typeof exhibitEventsFromTags>[0], eventIds));
+  const fullIncluded = args.exhibitsOnly ? allEvents.filter(event => tags[event.id]?.tagged) : allEvents;
+  const limit = args.previewLimit || null;
+  const included = limit ? limitForPreview(fullIncluded, Math.max(0, limit.maxCards), event => !!tags[event.id]?.tagged) : fullIncluded;
   const cards: CaseReportCard[] = [];
   const linkedNames = new Set<string>();
   const idByEvent = new Map<string, string>();
@@ -1046,7 +1107,24 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
     });
   });
   const mediaFiles = copyMedia ? args.files.filter(file => isReportMediaFile(file)) : [];
-  mediaFiles.forEach((file, index) => {
+  const mediaEligible = limit
+    ? mediaFiles.filter(file => {
+      const tagged = !!tags[mediaFileTagKey(file)]?.tagged;
+      if (args.exhibitsOnly && !tagged) return false;
+      return tagged || !linkedNames.has(`${file.relativePath || ''}::${file.name}`);
+    })
+    : mediaFiles;
+  const mediaCandidates = limit
+    ? limitForPreview(mediaEligible, Math.max(0, limit.maxMedia), file => !!tags[mediaFileTagKey(file)]?.tagged)
+    : mediaFiles;
+  let previewNote = '';
+  if (limit && (included.length < fullIncluded.length || mediaCandidates.length < mediaEligible.length)) {
+    const parts: string[] = [];
+    if (included.length < fullIncluded.length) parts.push(`${included.length.toLocaleString('en-US')} of ${fullIncluded.length.toLocaleString('en-US')} records`);
+    if (mediaCandidates.length < mediaEligible.length) parts.push(`${mediaCandidates.length.toLocaleString('en-US')} of ${mediaEligible.length.toLocaleString('en-US')} media items`);
+    previewNote = `Preview only: this case is large, so the preview shows the first ${parts.join(' and ')}, with tagged exhibits first. The summary below counts only what is in this preview. The exported HTML report and PDF include everything.`;
+  }
+  mediaCandidates.forEach((file, index) => {
     const key = mediaFileTagKey(file);
     const tagged = !!tags[key]?.tagged;
     const referenced = linkedNames.has(`${file.relativePath || ''}::${file.name}`);
@@ -1114,21 +1192,25 @@ export function prepareCaseReport(args: AssembleReportArgs): PreparedCaseReport 
     appVersion: args.appVersion || CASE_REPORT_VERSION,
     accounts: args.accounts,
     cards,
-    locations: args.locations.map(point => {
+    locations: args.locations.concat(taggedLocationsFromTags(tags, args.locations)).map(point => {
       const tagged = !!(point.tagged || (point.eventId && tags[point.eventId]?.tagged) || (point.tagKey && tags[point.tagKey]?.tagged));
       return {
         ...point,
         label: (point.label || 'Location').replace(/\\/g, '/').split('/').pop() || 'Location',
-        cardId: point.cardId || (point.eventId ? idByEvent.get(point.eventId) || '' : ''),
+        cardId: point.cardId
+          || (point.eventId ? idByEvent.get(point.eventId) || '' : '')
+          || (point.tagKey ? idByEvent.get(point.tagKey) || '' : ''),
         tagged,
       };
     }).filter(point => !args.exhibitsOnly || point.tagged),
+    mapCapture: cleanMapCapture(args.mapCapture),
+    ...(previewNote ? { previewNote } : {}),
     entities: args.entities,
     sources: [...sources.values()],
     basemap: args.basemap || null,
     totals: {
       events: args.events.length,
-      tagged: args.events.filter(event => tags[event.id]?.tagged).length + mediaFiles.filter(file => tags[mediaFileTagKey(file)]?.tagged).length,
+      tagged: allEvents.filter(event => tags[event.id]?.tagged).length + mediaFiles.filter(file => tags[mediaFileTagKey(file)]?.tagged).length,
       messages: count('message'),
       connections: count('connection'),
       files: count('file'),

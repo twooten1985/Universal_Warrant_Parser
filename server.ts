@@ -48,7 +48,7 @@ import { rescanCaseLocations } from "./src/lib/scanCaseLocations";
 import { parseFileAtPath, readTextPreview } from "./src/lib/parseSourceFile";
 import { cancelPortableExport, getPortableExport, startPortableExport } from "./src/lib/streamPortableCase";
 import { startHtmlReportJob, startPdfReportJob, getReportJob } from "./src/lib/reportJobs";
-import type { AssembleReportArgs } from "./src/lib/caseReportHtml";
+import { cleanMapCapture, type AssembleReportArgs } from "./src/lib/caseReportHtml";
 import type { ForensicEvent, ProviderType } from "./src/types";
 import { extractFrames, newJob } from "./src/lib/ffmpegFrames";
 import { folderSummary, isExtensionlessZip, pathKind } from "./src/lib/pathInspect";
@@ -1002,6 +1002,7 @@ async function startServer() {
         ? body.locations as AssembleReportArgs["locations"]
         : savedLocations(caseDbId, files, events, (body.evidenceTags && typeof body.evidenceTags === "object" ? body.evidenceTags : workspace.evidence_tags) as Record<string, { tagged?: boolean }>),
       entities: Array.isArray(body.entities) ? body.entities as AssembleReportArgs["entities"] : [],
+      mapCapture: cleanMapCapture(body.mapCapture),
     };
   };
 

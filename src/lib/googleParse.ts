@@ -4,6 +4,7 @@
  * A time is taken from the record. If the record has none, the event is untimed.
  */
 
+import { isValidIpAddress, isValidIpv4 } from './ipAddress';
 import type { AccountRecord, ForensicEvent } from '../types';
 import { describeCategory, lookupCategory } from './googleCategories';
 import {
@@ -192,11 +193,11 @@ function rowTime(row: Record<string, string>): { iso: string; untimed: boolean }
 function cleanIpCell(value: string): string {
   const v = value.trim();
   if (!v || /^unknown$|^n\/a$|^-$/i.test(v)) return '';
-  if (isIpv6(v) || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(v)) return v;
+  if (isValidIpAddress(v)) return v;
   const found = extractIps(v);
   if (found[0]) return found[0];
   const bare = v.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
-  return bare ? bare[0] : '';
+  return bare && isValidIpv4(bare[0]) ? bare[0] : '';
 }
 
 function rowIp(row: Record<string, string>): { ip?: string; proxied?: string } {

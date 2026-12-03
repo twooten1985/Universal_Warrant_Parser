@@ -16,6 +16,8 @@ interface ForensicDesktopApi {
   appleBackupSummary?: (roots: string[]) => Promise<{ backups: any[]; events: any[] }>;
   hashFile?: (filePath: string) => Promise<string>;
   sendTagState?: (keys: string[]) => void;
+  /** PNG data URL of this rectangle of the window, from Electron capturePage. Empty string on failure. */
+  captureRect?: (rect: { x: number; y: number; width: number; height: number }) => Promise<string>;
   onBackupTags?: (fn: (data: { items: Array<{ key: string; meta?: Record<string, unknown> }>; tagged: boolean }) => void) => () => void;
   onAppleImportComplete?: (fn: (data: { outDir: string; roots: { extracted: string | string[]; derived: string }; accounts: unknown[]; backups: number }) => void) => () => void;
 }

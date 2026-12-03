@@ -365,6 +365,27 @@ ipcMain.handle('uwrp-pick-save-folder', async (event, defaultName) => {
   if (result.canceled || !result.filePaths || !result.filePaths[0]) return '';
   return path.join(result.filePaths[0], String(defaultName || 'report'));
 });
+// Pixels of one rectangle of the calling window (the Locations map). Used instead of a DOM
+// re-renderer so modern CSS colors (oklch) cannot break the capture. Returns '' on failure.
+ipcMain.handle('uwrp-capture-rect', async (event, rect) => {
+  try {
+    const r = rect && typeof rect === 'object' ? rect : {};
+    const nums = [r.x, r.y, r.width, r.height].map(Number);
+    if (nums.some(n => !Number.isFinite(n)) || nums[2] < 8 || nums[3] < 8 || nums[2] > 20000 || nums[3] > 20000) return '';
+    const zoom = typeof event.sender.getZoomFactor === 'function' ? (event.sender.getZoomFactor() || 1) : 1;
+    const image = await event.sender.capturePage({
+      x: Math.max(0, Math.round(nums[0] * zoom)),
+      y: Math.max(0, Math.round(nums[1] * zoom)),
+      width: Math.round(nums[2] * zoom),
+      height: Math.round(nums[3] * zoom),
+    });
+    if (!image || image.isEmpty()) return '';
+    return image.toDataURL();
+  } catch (err) {
+    logCrash(err, 'map-capture', false);
+    return '';
+  }
+});
 ipcMain.handle('uwrp-pick-save-pdf', async (event, defaultName) => {
   const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
   const result = await dialog.showSaveDialog(win, {

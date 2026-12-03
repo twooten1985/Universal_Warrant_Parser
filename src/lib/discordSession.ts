@@ -18,6 +18,7 @@
  * this label scan still skips.
  */
 
+import { isValidIpv4 } from './ipAddress';
 import type {
   AccountRecord,
   DiscordLoginActivity,
@@ -68,7 +69,10 @@ const PROFILE_FIELDS: Array<{ field: keyof SessionExtract | 'lastSeenAt'; re: Re
 export function isMappableIpAddress(value: string | null | undefined): boolean {
   if (!value || isNonIdentifier(value)) return false;
   const v = value.trim().toLowerCase();
-  return v !== 'unknown' && v !== 'none' && v !== '-' && v !== '—' && v !== 'n/a';
+  if (v === 'unknown' || v === 'none' || v === '-' || v === '—' || v === 'n/a') return false;
+  // Dotted digits that are not a real IPv4 address (e.g. "07.01.06.41", a date and time) are not IPs.
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(v) && !isValidIpv4(v)) return false;
+  return true;
 }
 
 export function parseDiscordUtcTimestamp(raw: string | null | undefined): string | null {

@@ -5,6 +5,7 @@
  * The email contains dots, so the numeric id is the anchor.
  */
 
+import { isIpv6, isValidIpAddress, isValidIpv4 } from './ipAddress';
 import { buildAccountKey } from '../identity';
 import { NON_GAIA_PRODUCTS } from './googleCategories';
 
@@ -147,6 +148,7 @@ export function isNonPublicIp(ip: string): boolean {
   if (!v) return true;
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v);
   if (m) {
+    if (!isValidIpv4(v)) return true;
     const a = Number(m[1]);
     const b = Number(m[2]);
     const c = Number(m[3]);
@@ -174,35 +176,7 @@ export function isNonPublicIp(ip: string): boolean {
   return false;
 }
 
-export function isIpv6(value: string): boolean {
-  const v = value.trim();
-  if (!v.includes(':')) return false;
-  if (v.length > 64) return false;
-  if ((v.match(/::/g) || []).length > 1) return false;
-  const zoneStripped = v.split('%')[0];
-  const halves = zoneStripped.split('::');
-  const check = (part: string, allowEmpty: boolean) => {
-    if (!part) return allowEmpty;
-    const bits = part.split(':');
-    if (bits.some(b => b.length < 1 || b.length > 4 || !/^[0-9a-f]+$/i.test(b))) {
-      const last = bits[bits.length - 1];
-      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(last)) {
-        return bits.slice(0, -1).every(b => b.length >= 1 && b.length <= 4 && /^[0-9a-f]+$/i.test(b));
-      }
-      return false;
-    }
-    return true;
-  };
-  if (halves.length === 1) {
-    const bits = halves[0].split(':');
-    return bits.length === 8 && check(halves[0], false);
-  }
-  if (halves.length !== 2) return false;
-  const left = halves[0] ? halves[0].split(':').length : 0;
-  const right = halves[1] ? halves[1].split(':').length : 0;
-  if (left + right > 7) return false;
-  return check(halves[0], true) && check(halves[1], true);
-}
+export { isIpv6 } from './ipAddress';
 
 const IPV4_RE = /(?:^|[^0-9.])((?:\d{1,3}\.){3}\d{1,3})(?![0-9.])/g;
 const IPV6_RE = /(?:^|[^0-9a-fA-F:])((?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:)|(?:[0-9a-fA-F]{1,4}:){1,4}:\d{1,3}(?:\.\d{1,3}){3})(?![0-9a-fA-F:])/g;
@@ -212,7 +186,7 @@ export function extractIps(text: string): string[] {
   const seen = new Set<string>();
   const push = (ip: string) => {
     const v = ip.trim();
-    if (!v || seen.has(v) || isNonPublicIp(v)) return;
+    if (!v || seen.has(v) || !isValidIpAddress(v) || isNonPublicIp(v)) return;
     seen.add(v);
     found.push(v);
   };

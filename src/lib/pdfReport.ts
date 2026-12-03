@@ -82,7 +82,7 @@ export async function writePdfReport(args: {
   destPath: string;
   report: AssembleReportArgs;
   onProgress?: (done: number, total: number, detail: string) => void;
-}): Promise<{ pdfPath: string; images: number; placeholders: number; mapMarkers: number; pages: number }> {
+}): Promise<{ pdfPath: string; images: number; placeholders: number; mapMarkers: number; mapCaptured: boolean; pages: number }> {
   const destPath = args.destPath;
   if (!destPath.toLowerCase().endsWith('.pdf')) throw new Error('The PDF report path must end in .pdf.');
   const prepared = prepareCaseReport({ ...args.report, basemapResolver: args.report.basemapResolver || basemapFor, embedMedia: false, linkLocalMedia: false });
@@ -147,6 +147,7 @@ export async function writePdfReport(args: {
   let images = 0;
   let placeholders = 0;
   let mapMarkers = 0;
+  let mapCaptured = false;
 
   // ---------- header ----------
   destination('top');
@@ -299,6 +300,7 @@ export async function writePdfReport(args: {
 
   if (plan.showLocations) {
     section('sec-locations', 'Locations', plan.typeCounts.location, 'location');
+    drawMapCapture();
     if (!plan.locations.length) muted('No coordinates were included.');
     else drawLocations();
   }
@@ -362,7 +364,7 @@ export async function writePdfReport(args: {
 
   doc.end();
   await done;
-  return { pdfPath: destPath, images, placeholders, mapMarkers, pages: pageNo };
+  return { pdfPath: destPath, images, placeholders, mapMarkers, mapCaptured, pages: pageNo };
 
   // ---------- helpers (hoisted) ----------
 
@@ -887,6 +889,38 @@ export async function writePdfReport(args: {
     doc.restore();
   }
 
+  /** The picture taken with Capture on the Locations tab, above the offline map. */
+  function drawMapCapture() {
+    const capture = input.mapCapture;
+    const buf = capture ? imageDataBuffer(capture.dataUrl) : null;
+    if (!capture || !buf) return;
+    let size: { width: number; height: number } | null = null;
+    try {
+      const img = (doc as any).openImage(buf) as { width: number; height: number };
+      size = { width: img.width, height: img.height };
+    } catch {
+      size = null;
+    }
+    if (!size || size.width < 1 || size.height < 1) return;
+    const scale = Math.min(CONTENT_W / size.width, 360 / size.height, 1.5);
+    const w = size.width * scale;
+    const h = size.height * scale;
+    ensure(h + 40);
+    destination('map-capture');
+    const top = doc.y;
+    doc.image(buf, MARGIN + (CONTENT_W - w) / 2, top, { width: w, height: h });
+    doc.save();
+    doc.rect(MARGIN + (CONTENT_W - w) / 2, top, w, h).lineWidth(0.8).strokeColor(LINE).stroke();
+    doc.restore();
+    doc.x = MARGIN;
+    doc.y = top + h + 5;
+    font('body', 8.5, MUT);
+    const when = capture.capturedAt ? ` Captured ${formatWhen(capture.capturedAt, zone)}.` : '';
+    doc.text(clean(`Map capture from the Locations tab.${when}${capture.caption ? ` ${capture.caption}` : ''}`), MARGIN, doc.y, { width: CONTENT_W });
+    doc.moveDown(0.8);
+    mapCaptured = true;
+  }
+
   function drawLocations() {
     const points = plan.locations;
     const map = planStaticMap(points, { width: CONTENT_W, height: 330, basemap: input.basemap || null });
@@ -955,6 +989,17 @@ export async function writePdfReport(args: {
       doc.y = y + rh;
     }
     if (points.length > shown.length) muted(`${points.length - shown.length} more locations are on the map and in the case but not listed here.`);
+  }
+}
+
+function imageDataBuffer(url: string): Buffer | null {
+  const m = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(url || '');
+  if (!m) return null;
+  try {
+    const buf = Buffer.from(m[2], 'base64');
+    return buf.length > 32 ? buf : null;
+  } catch {
+    return null;
   }
 }
 

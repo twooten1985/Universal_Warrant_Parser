@@ -4,13 +4,17 @@ import 'leaflet/dist/leaflet.css';
 import 'leaflet.markercluster';
 import 'leaflet.markercluster/dist/MarkerCluster.css';
 import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
-import html2canvas from 'html2canvas';
 import { Camera, Eye, Layers, Map, RefreshCw } from 'lucide-react';
 import { kindLabel, type LocationKind } from '../lib/locationRecord';
 import { isNonPublicIp } from '../lib/googleFolders';
 import { locationsToCsv, locationsToKml } from '../lib/locationExport';
 import { locationTagKey } from '../lib/locationTag';
 import type { IpMapRecord } from '../lib/googleView';
+import { isValidIpAddress } from '../lib/ipAddress';
+import { captureMapElement } from '../lib/mapCapture';
+import { locationExhibitMeta } from '../lib/locationExhibit';
+import type { ExhibitMeta } from '../lib/exhibits';
+import type { CaseReportMapCapture } from '../lib/caseReportHtml';
 
 const STREET_TILES = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
 const SATELLITE_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
@@ -51,9 +55,22 @@ interface LocationsMapProps {
   onRescan?: () => void;
   rescanning?: boolean;
   evidenceTags?: Record<string, { tagged?: boolean; notes?: string }>;
-  onToggleTag?: (key: string) => void;
-  onUpdateNotes?: (key: string, notes: string) => void;
+  /** meta is set for points that are not a parsed record, so the tag becomes an exhibit. */
+  onToggleTag?: (key: string, meta?: ExhibitMeta) => void;
+  onUpdateNotes?: (key: string, notes: string, meta?: ExhibitMeta) => void;
+  /** Called with the picture after Capture, so it can go into the report. */
+  onCapture?: (capture: CaseReportMapCapture) => void;
+  /** When the last capture that is in the report was taken. */
+  capturedAt?: string | null;
 }
+
+/** Exhibit meta for a point that has no parsed record behind it. */
+function tagMetaFor(point: MapPoint): ExhibitMeta | undefined {
+  return point.eventId ? undefined : locationExhibitMeta(point);
+}
+
+// One lookup per address per session, so reopening the tab does not re-query every IP.
+const ipLookupCache = new globalThis.Map<string, { loc?: string; city?: string; region?: string; country?: string; org?: string } | null>();
 
 function escapeHtml(value: unknown): string {
   return String(value ?? '')
@@ -118,6 +135,8 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
   evidenceTags,
   onToggleTag,
   onUpdateNotes,
+  onCapture,
+  capturedAt,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -134,6 +153,9 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
   const [mapStyle, setMapStyle] = useState<'street' | 'satellite'>('street');
   const [cluster, setCluster] = useState(true);
   const [capturing, setCapturing] = useState(false);
+  const [captureStatus, setCaptureStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const onCaptureRef = useRef(onCapture);
+  onCaptureRef.current = onCapture;
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [includeUndated, setIncludeUndated] = useState(true);
@@ -170,14 +192,22 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
       for (const ip of ips) {
         if (!ip || seen.has(ip)) continue;
         seen.add(ip);
-        if (ip.includes('Unknown') || isNonPublicIp(ip)) continue;
+        // Only real IPv4/IPv6 addresses are looked up. Dotted dates such as 07.01.06.41 are not IPs.
+        if (!isValidIpAddress(ip) || isNonPublicIp(ip)) continue;
         try {
-          const apiKey = localStorage.getItem('ipinfo_api_key');
-          const url = apiKey ? `https://ipinfo.io/${ip}/json?token=${apiKey}` : `https://ipinfo.io/${ip}/json`;
-          const res = await fetch(url);
-          if (!res.ok) continue;
-          const data = await res.json();
-          if (!data.loc) continue;
+          let data = ipLookupCache.get(ip);
+          if (data === undefined) {
+            const apiKey = localStorage.getItem('ipinfo_api_key');
+            const url = apiKey
+              ? `https://ipinfo.io/${encodeURIComponent(ip)}/json?token=${encodeURIComponent(apiKey)}`
+              : `https://ipinfo.io/${encodeURIComponent(ip)}/json`;
+            const res = await fetch(url);
+            if (!alive) return;
+            if (res.status === 429) break;
+            data = res.ok ? await res.json() : null;
+            if (res.ok || res.status === 404) ipLookupCache.set(ip, data ?? null);
+          }
+          if (!data?.loc) continue;
           const [lat, lng] = String(data.loc).split(',').map(Number);
           if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
           const meta = ipRecordsRef.current.find(row => row.ip === ip);
@@ -296,13 +326,13 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
       `);
       marker.on('popupopen', (event) => {
         const root = event.popup.getElement();
-        root?.querySelector('[data-uwrp-tag]')?.addEventListener('click', () => onToggleTagRef.current?.(tagKey));
+        root?.querySelector('[data-uwrp-tag]')?.addEventListener('click', () => onToggleTagRef.current?.(tagKey, tagMetaFor(point)));
         root?.querySelector('[data-uwrp-open="media"]')?.addEventListener('click', () => {
           if (openMedia) onOpenMediaRef.current?.(openMedia);
         });
         root?.querySelector('[data-uwrp-open="record"]')?.addEventListener('click', () => onOpenRecordRef.current?.(point));
         const notesBox = root?.querySelector('[data-uwrp-notes]') as HTMLTextAreaElement | null;
-        notesBox?.addEventListener('change', () => onUpdateNotesRef.current?.(tagKey, notesBox.value));
+        notesBox?.addEventListener('change', () => onUpdateNotesRef.current?.(tagKey, notesBox.value, tagMetaFor(point)));
         const copyBtn = root?.querySelector('[data-uwrp-copy]') as HTMLButtonElement | null;
         copyBtn?.addEventListener('click', () => {
           void navigator.clipboard?.writeText(`${point.lat.toFixed(6)}, ${point.lng.toFixed(6)}`).then(() => { copyBtn.textContent = 'Copied'; });
@@ -362,15 +392,26 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
   const capture = async () => {
     if (!mapContainerRef.current) return;
     setCapturing(true);
+    setCaptureStatus(null);
     try {
       await new Promise(resolve => setTimeout(resolve, 200));
-      const canvas = await html2canvas(mapContainerRef.current, { useCORS: true, logging: false, backgroundColor: '#0f172a' });
+      mapRef.current?.closePopup();
+      const shot = await captureMapElement(mapContainerRef.current, '#0f172a');
+      const at = new Date().toISOString();
       const link = document.createElement('a');
-      link.download = `locations-map-${new Date().toISOString().slice(0, 10)}.png`;
-      link.href = canvas.toDataURL('image/png');
+      link.download = `locations-map-${at.slice(0, 10)}.png`;
+      link.href = shot.dataUrl;
       link.click();
+      const taggedCount = visible.filter(point => !!tagsRef.current?.[locationTagKey(point)]?.tagged).length;
+      onCaptureRef.current?.({
+        dataUrl: shot.dataUrl,
+        capturedAt: at,
+        caption: `${visible.length.toLocaleString()} point${visible.length === 1 ? '' : 's'} shown${taggedCount ? `, ${taggedCount} tagged` : ''}${fromDate || toDate ? `, dates ${fromDate || '…'} to ${toDate || '…'}` : ''}. ${mapStyle === 'satellite' ? 'Satellite imagery © Esri.' : 'Map data © OpenStreetMap contributors.'}`,
+      });
+      setCaptureStatus({ ok: true, text: onCaptureRef.current ? 'Map captured. The PNG was saved and the picture is added to the report Locations section.' : 'Map captured and saved as a PNG.' });
     } catch (err) {
       console.error('Map capture failed', err);
+      setCaptureStatus({ ok: false, text: err instanceof Error ? err.message : 'Could not capture the map.' });
     } finally {
       setCapturing(false);
     }
@@ -393,6 +434,14 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             {visible.length.toLocaleString()} points shown. IP lookup is {lookupIps ? 'on' : 'off'} and does not hide photo, video, or file locations.
           </p>
+          {captureStatus && (
+            <p role="status" data-capture-status={captureStatus.ok ? 'ok' : 'error'} className={`text-xs mt-1 font-semibold ${captureStatus.ok ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'}`}>
+              {captureStatus.text}
+            </p>
+          )}
+          {!captureStatus && capturedAt && (
+            <p className="text-xs mt-1 text-slate-500 dark:text-slate-400">Map capture from {new Date(capturedAt).toLocaleString()} is in the report Locations section.</p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={() => setMapStyle(mapStyle === 'street' ? 'satellite' : 'street')} className="px-3 py-1.5 text-[11px] font-bold rounded-lg border border-slate-200 dark:border-slate-700">
@@ -478,7 +527,7 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => onToggleTag?.(tagKey)}
+                  onClick={() => onToggleTag?.(tagKey, tagMetaFor(point))}
                   className="shrink-0 px-2 py-1 text-[11px] font-bold rounded-md border border-amber-400 text-amber-800 dark:text-amber-200"
                 >
                   {tag?.tagged ? 'Tagged' : 'Tag'}
@@ -486,7 +535,7 @@ export const LocationsMap: React.FC<LocationsMapProps> = ({
               </div>
               <textarea
                 value={tag?.notes || ''}
-                onChange={e => onUpdateNotes?.(tagKey, e.target.value)}
+                onChange={e => onUpdateNotes?.(tagKey, e.target.value, tagMetaFor(point))}
                 rows={2}
                 placeholder="Location notes"
                 className="mt-2 w-full rounded border border-slate-200 dark:border-slate-700 bg-transparent px-2 py-1"

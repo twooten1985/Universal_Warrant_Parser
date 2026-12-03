@@ -67,6 +67,11 @@ import { TagChips } from './components/CustomTags';
 import { assembleCaseReport, mediaExhibitTimestamp } from './lib/caseReportHtml';
 import { isHeicName } from './lib/heicPreview';
 import { locationTagKey } from './lib/locationTag';
+import { isValidIpv4 } from './lib/ipAddress';
+import { withLocationTagMeta } from './lib/locationExhibit';
+import { REPORT_PREVIEW_LIMIT } from './lib/reportPreview';
+import type { ExhibitMeta } from './lib/exhibits';
+import type { CaseReportMapCapture } from './lib/caseReportHtml';
 import { HashSetManager } from './components/HashSetManager';
 import {
   collectCaseHashes,
@@ -262,6 +267,9 @@ export default function App() {
   const [mediaFocus, setMediaFocus] = useState<{ name: string; nonce: number } | null>(null);
   const [workspaceFocus, setWorkspaceFocus] = useState<string | null>(null);
   const [rescanningLocations, setRescanningLocations] = useState(false);
+  /** Last picture from Capture on the Locations tab; goes into the report Locations section. */
+  const [mapCapture, setMapCapture] = useState<CaseReportMapCapture | null>(null);
+  useEffect(() => { setMapCapture(null); }, [currentCaseDbId]);
   const fetchSavedCases = async () => {
     try {
       const res = await fetch('/api/cases');
@@ -1037,7 +1045,9 @@ export default function App() {
     localStorage.setItem('forensic_evidence_tags_v2', JSON.stringify(evidenceTags));
   }, [evidenceTags]);
 
-  const handleToggleTag = (eventId: string) => {
+  // meta is passed for items that are not parsed records (for example a tagged map point),
+  // so the tag becomes an exhibit on the Exhibits page and in the report.
+  const handleToggleTag = (eventId: string, meta?: ExhibitMeta) => {
     setEvidenceTags(prev => {
       const current = prev[eventId];
       return {
@@ -1046,12 +1056,13 @@ export default function App() {
           ...current,
           tagged: !current?.tagged,
           notes: current?.notes || '',
+          ...(meta ? { meta: { ...(current?.meta || {}), ...meta } } : {}),
         }
       };
     });
   };
 
-  const handleUpdateNotes = (eventId: string, notes: string) => {
+  const handleUpdateNotes = (eventId: string, notes: string, meta?: ExhibitMeta) => {
     setEvidenceTags(prev => {
       const current = prev[eventId];
       return {
@@ -1059,7 +1070,8 @@ export default function App() {
         [eventId]: {
           ...current,
           tagged: current?.tagged ?? true,
-          notes
+          notes,
+          ...(meta ? { meta: { ...(current?.meta || {}), ...meta } } : {}),
         }
       };
     });
@@ -2005,6 +2017,13 @@ export default function App() {
 
   const ipRecords = useMemo(() => ipMapRecords(activeResult?.events || []), [activeResult]);
 
+  // Location tags saved before tags carried exhibit meta get it filled in from the point,
+  // so every tagged map point shows on the Exhibits page and in the report.
+  const exhibitTags = useMemo(
+    () => withLocationTagMeta(evidenceTags, locationPoints, new Set((parsedResult?.events || []).map(event => event.id))),
+    [evidenceTags, locationPoints, parsedResult]
+  );
+
   const hasLocationTab = locationPoints.length > 0 || ipRecords.length > 0 || (parsedResult?.summaryStats.uniqueIPs.length || 0) > 0;
 
   const fileTableSlice = useMemo(
@@ -2169,6 +2188,7 @@ export default function App() {
           let match;
           while ((match = ipRegex.exec(evt.content)) !== null) {
             const ip = match[0];
+            if (!isValidIpv4(ip)) continue;
             if (!ipToProviders[ip]) ipToProviders[ip] = new Set();
             ipToProviders[ip].add(provName);
             addOccurrence(ip, provName, file.name, `Mentioned IP address in content: "${evt.content}"`, evt.timestamp, evt.id);
@@ -2336,7 +2356,7 @@ export default function App() {
     });
 
     const seen = new Set(list.map(item => item.id));
-    for (const evt of exhibitEventsFromTags(evidenceTags, new Set(activeResult.events.map(event => event.id)))) {
+    for (const evt of exhibitEventsFromTags(exhibitTags, new Set(activeResult.events.map(event => event.id)))) {
       if (seen.has(evt.id)) continue;
       seen.add(evt.id);
       list.push({
@@ -2355,7 +2375,7 @@ export default function App() {
     }
 
     return list;
-  }, [activeResult, evidenceTags, loadedFiles]);
+  }, [activeResult, evidenceTags, exhibitTags, loadedFiles]);
 
   // Filtered exhibits based on the search query
   const filteredExhibits = useMemo(() => {
@@ -3201,7 +3221,7 @@ export default function App() {
     setLoadedFiles(prev => prev.filter(f => f.name !== name));
   };
 
-  const buildCurrentReport = (embedMedia: boolean, files: UploadedFile[] = loadedFiles, linkLocalMedia = false) => {
+  const buildCurrentReport = (embedMedia: boolean, files: UploadedFile[] = loadedFiles, linkLocalMedia = false, previewLimit: { maxCards: number; maxMedia: number } | null = null) => {
     const hashLabels: Record<string, string[]> = {};
     hashHits.forEach((hits, hash) => {
       hashLabels[hash] = hits.map(hit => `${hit.name} (${hit.category})`);
@@ -3237,10 +3257,12 @@ export default function App() {
       linkLocalMedia,
       events: [
         ...(parsedResult?.events || []),
-        ...exhibitEventsFromTags(evidenceTags, new Set((parsedResult?.events || []).map(event => event.id))),
+        ...exhibitEventsFromTags(exhibitTags, new Set((parsedResult?.events || []).map(event => event.id))),
       ],
       files,
-      tags: evidenceTags,
+      tags: exhibitTags,
+      mapCapture,
+      previewLimit,
       tagDefinitions,
       accounts,
       locations: locationPoints.filter(point => point.kind !== 'ip').map(point => {
@@ -3253,7 +3275,7 @@ export default function App() {
           capturedAt: point.capturedAt || '',
           eventId: point.eventId || '',
           tagKey,
-          tagged: !!evidenceTags[tagKey]?.tagged,
+          tagged: !!exhibitTags[tagKey]?.tagged,
         };
       }),
       entities: discoveredEntities.map(entity => ({
@@ -3266,6 +3288,23 @@ export default function App() {
       hashLabels,
     });
   };
+
+  const reportPreviewHtml = useMemo(() => {
+    if (!isReportOpen) return '';
+    try {
+      return buildCurrentReport(false, loadedFiles, true, REPORT_PREVIEW_LIMIT).html;
+    } catch (err) {
+      console.error('Report preview failed', err);
+      return '<p style="font:14px sans-serif;padding:24px">The preview could not be built. Export the HTML report or the PDF; exports are built outside the window.</p>';
+    }
+  }, [
+    isReportOpen, loadedFiles, parsedResult, exhibitTags, tagDefinitions, mapCapture, locationPoints, discoveredEntities,
+    caseId, reportAgency, reportItemNumber, investigatorName, suspectName, activeProvider, reportNotes, reportLogo,
+    reportTimelineOnlyTagged, reportBlurImages, reportTimeZone, reportRedactIp, reportRedactPii,
+    reportIncludeAccountMetadata, reportIncludeMessages, reportIncludeTimeline, reportIncludeMedia,
+    reportIncludeEntityDiscovery, reportIncludeLocations, reportIncludeSources, reportIncludeCaseMetadata,
+    activeResult, hashHits, vicHashes,
+  ]);
 
   const reportRequestBody = () => ({
     caseDbId: currentCaseDbId,
@@ -3291,8 +3330,9 @@ export default function App() {
     includeSources: reportIncludeSources,
     includeCaseIdentifiers: reportIncludeCaseMetadata,
     embedMedia: reportEmbedMedia,
-    evidenceTags,
+    evidenceTags: exhibitTags,
     tagDefinitions,
+    mapCapture,
     // A very long list is rebuilt from the saved case on the server instead of riding in this request.
     locations: locationPoints.length > 20000 ? [] : locationPoints.filter(point => point.kind !== 'ip').map(point => {
       const tagKey = locationTagKey(point);
@@ -3304,7 +3344,7 @@ export default function App() {
         capturedAt: point.capturedAt || '',
         eventId: point.eventId || '',
         tagKey,
-        tagged: !!evidenceTags[tagKey]?.tagged,
+        tagged: !!exhibitTags[tagKey]?.tagged,
       };
     }),
     entities: discoveredEntities.map(entity => ({
@@ -5346,6 +5386,8 @@ ${assocFilePathInZip}
                     evidenceTags={evidenceTags}
                     onToggleTag={handleToggleTag}
                     onUpdateNotes={handleUpdateNotes}
+                    onCapture={setMapCapture}
+                    capturedAt={mapCapture?.capturedAt || null}
                     onRescan={() => { void rescanLocations(); }}
                     onOpenMedia={(name) => {
                       setMediaFocus({ name, nonce: Date.now() });
@@ -6629,15 +6671,12 @@ ${assocFilePathInZip}
 
               {/* Right Column: the same report document Print and the zip export use */}
               <div className="flex-1 bg-stone-100 min-h-0">
-                {(parsedResult?.events.length || 0) > 2500 || loadedFiles.filter(file => file.isMedia).length > 400 ? (
-                  <p className="p-6 text-sm text-slate-600">This case is too large to preview inside the window. Export the HTML report or the PDF. The window stays open.</p>
-                ) : (
-                  <iframe
-                    title="Case report preview"
-                    className="w-full h-full min-h-[70vh] bg-white border-0"
-                    srcDoc={isReportOpen ? buildCurrentReport(false, loadedFiles, true).html : ''}
-                  />
-                )}
+                {/* Large cases preview the first records (tagged exhibits first) instead of refusing; exports always include everything. */}
+                <iframe
+                  title="Case report preview"
+                  className="w-full h-full min-h-[70vh] bg-white border-0"
+                  srcDoc={reportPreviewHtml}
+                />
               </div>
             </div>
 
