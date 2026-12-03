@@ -23,6 +23,10 @@ export interface EvidenceTagMeta {
   domain?: string;
   relativePath?: string;
   fileID?: string;
+  /** Tagged map point: which layer it came from and its coordinates. */
+  locationKind?: string;
+  lat?: number;
+  lng?: number;
 }
 
 export interface EvidenceTagRecord {
@@ -73,7 +77,7 @@ export function portableTagStorageKey(meta: PortableTagIdentity): string {
   return `uwrp-portable-tags:v1:export:${fnv1a(fingerprint)}`;
 }
 
-const META_KEYS = ['source', 'kind', 'account', 'path', 'sha256', 'timestamp', 'description', 'category', 'backupId', 'device', 'domain', 'relativePath', 'fileID'] as const;
+const META_KEYS = ['source', 'kind', 'account', 'path', 'sha256', 'timestamp', 'description', 'category', 'backupId', 'device', 'domain', 'relativePath', 'fileID', 'locationKind'] as const;
 
 export function readTagMeta(value: unknown): EvidenceTagMeta | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -82,6 +86,10 @@ export function readTagMeta(value: unknown): EvidenceTagMeta | undefined {
   for (const key of META_KEYS) {
     const raw = row[key];
     if (typeof raw === 'string' && raw) out[key] = raw;
+  }
+  for (const key of ['lat', 'lng'] as const) {
+    const raw = typeof row[key] === 'string' ? Number(row[key]) : row[key];
+    if (typeof raw === 'number' && Number.isFinite(raw) && Math.abs(raw) <= 180) out[key] = raw;
   }
   return Object.keys(out).length ? out : undefined;
 }

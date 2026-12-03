@@ -10,13 +10,15 @@ import { appleContext } from './appleParsers';
 export interface ExhibitMeta {
   source?: string; kind?: string; account?: string; path?: string; sha256?: string; timestamp?: string; description?: string;
   category?: string;
+  /** Tagged map points: coordinates and which layer they came from (photo EXIF, IP lookup, …). */
+  lat?: number; lng?: number; locationKind?: string;
   backupId?: string; device?: string; domain?: string; relativePath?: string; fileID?: string;
 }
 export interface TagEntry { tagged?: boolean; notes?: string; meta?: ExhibitMeta; labels?: string[] }
 export type TagMap = Record<string, TagEntry>;
 export interface TagItem { key: string; meta?: ExhibitMeta }
 
-const CAT: Record<string, ForensicEvent['category']> = { message: 'message', attachment: 'file', call: 'call', photo: 'file', file: 'file', 'icloud-file': 'file', 'dropbox-file': 'file', 'file-activity': 'file', 'auth-log': 'connection', mobile: 'connection', computer: 'profile', billing: 'other', contact: 'profile', device: 'profile', app: 'other' };
+const CAT: Record<string, ForensicEvent['category']> = { message: 'message', attachment: 'file', call: 'call', photo: 'file', file: 'file', 'icloud-file': 'file', 'dropbox-file': 'file', 'file-activity': 'file', 'auth-log': 'connection', mobile: 'connection', computer: 'profile', billing: 'other', contact: 'profile', device: 'profile', app: 'other', location: 'other' };
 
 export function exhibitEventsFromTags(tags: TagMap, existingIds: Set<string>): ForensicEvent[] {
   const out: ForensicEvent[] = [];
@@ -28,6 +30,7 @@ export function exhibitEventsFromTags(tags: TagMap, existingIds: Set<string>): F
       id: key, timestamp: m.timestamp || 'Unknown', category: CAT[m.kind || ''] || 'other',
       sender: m.source === 'Backup' ? `iOS backup${m.device ? ' ' + m.device : ''}` : (m.source === 'Dropbox' ? 'Dropbox' : (m.account || m.source || 'Exhibit')), recipient: '',
       content: m.description || key, sourceFile,
+      ...(hasCoords(m) ? { location: `${Number(m.lat).toFixed(5)}, ${Number(m.lng).toFixed(5)}` } : {}),
       accountKey: m.account ? `apple icloud::uid::${m.account}` : undefined, targetAccount: m.account || undefined,
       details: {
         kind: 'exhibit-' + (m.kind || 'item'),
@@ -39,6 +42,10 @@ export function exhibitEventsFromTags(tags: TagMap, existingIds: Set<string>): F
     });
   }
   return out;
+}
+
+function hasCoords(m: ExhibitMeta): boolean {
+  return m.lat != null && m.lng != null && Number.isFinite(Number(m.lat)) && Number.isFinite(Number(m.lng));
 }
 
 export function originalLabel(m: ExhibitMeta): string {

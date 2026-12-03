@@ -3,6 +3,7 @@
  * relativePath = "<account>/<TYPE>/<rest...>" so every record is tied to its account.
  * Media files never reach this module; they go to MediaVault with in-memory previews.
  */
+import { isValidIpv4 } from './ipAddress';
 import type { ForensicEvent, ParseResult } from '../types';
 
 export const APPLE_PROVIDER_LABEL = 'Apple iCloud';
@@ -75,7 +76,8 @@ export function appleTime(raw: string | undefined, sheetTz = 'GMT'): string {
   return new Date(ms).toISOString();
 }
 
-const IP_RE = /^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}$/i;
+const IPV6_LOOSE_RE = /^[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}$/i;
+const IP_RE = { test: (ip: string) => isValidIpv4(ip) || IPV6_LOOSE_RE.test(ip) };
 function finish(events: ForensicEvent[], accountInfo?: ParseResult['accountInfo']): ParseResult {
   const ips = new Set<string>(); const ts: string[] = [];
   let m = 0, c = 0, f = 0, k = 0;

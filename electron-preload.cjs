@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('forensicDesktop', {
   openExternal(filePath) { ipcRenderer.send('uwrp-open-external', String(filePath || '')); },
   appleBackupSummary(roots) { return ipcRenderer.invoke('apple:backup-summary', roots || []); },
   hashFile(filePath) { return ipcRenderer.invoke('uwrp-hash-file', String(filePath || '')); },
+  captureRect(rect) { return ipcRenderer.invoke('uwrp-capture-rect', rect || {}); },
   sendTagState(keys) { ipcRenderer.send('uwrp-tag-state', Array.isArray(keys) ? keys : []); },
   onBackupTags(fn) {
     const handler = (_event, data) => fn(data);

@@ -2,6 +2,7 @@
  * Dropbox file-activity CSV and user-metadata text.
  * Times stay in the UTC form Dropbox wrote. Nothing here invents a local clock.
  */
+import { isValidIpv4 } from './ipAddress';
 import type { AccountRecord, ForensicEvent } from '../types';
 import { buildAccountKey } from '../identity';
 import {
@@ -218,7 +219,7 @@ const TIME_RE = /\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\s+UTC)?/;
 
 function ipFromLine(line: string): string {
   const v4 = line.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
-  if (v4 && v4[0].split('.').every(part => Number(part) <= 255)) return v4[0];
+  if (v4 && isValidIpv4(v4[0])) return v4[0];
   const tokens = line.split(/[\s,]+/);
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
